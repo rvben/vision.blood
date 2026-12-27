@@ -1,0 +1,6 @@
+Package {
+    name: "example"
+    src: "."
+    caps: [.Stdio]
+    deps: [Dep { name: "vision", source: .Path { path: ".." } }]
+}

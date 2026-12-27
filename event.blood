@@ -1,0 +1,490 @@
+/// Events from tracks, and their grouping into activities.
+///
+/// An event is one object, one press of a doorbell or one sound. An activity holds the events of one camera until
+/// `QUIET_MS` pass without one. The builder keeps what is open and reports changes; the caller stores them.
+namespace vision
+
+/// How long after the last event of an activity ends before the activity closes.
+pub const QUIET_MS: i64 = 90_000
+
+/// How long a confirmed object may be missed before its event ends.
+priv const MISSED_MS: i64 = 3000
+
+/// How long a person or animal may stand still before its event ends.
+priv const REST_MS: i64 = 120_000
+
+/// The most points of a path.
+priv const MAX_PATH: u64 = 200
+
+/// The least time between two updates of an event that only grew its path.
+priv const UPDATE_MS: i64 = 2000
+
+/// Where an object was at a time.
+@derive(Copy)
+pub struct PathPoint {
+    pub time_ms: i64
+    pub rect: Rect
+}
+
+/// One tracked object, one press of a doorbell or one sound.
+pub struct Event {
+    /// Unique for the builder, from 1.
+    pub number: u64
+    /// The number of its activity.
+    pub activity: u64
+    /// The track it follows; 0 for a doorbell press or a sound.
+    pub track: u64
+    pub label: Label
+    /// The highest score.
+    pub score: f32
+    pub started_ms: i64
+    /// `.None` while it is going on.
+    pub ended_ms: Option<i64>
+    /// The moment that shows the object best, and its box then, which is empty for a sound.
+    pub best_ms: i64
+    pub best: Rect
+    pub path: Vec<PathPoint>
+    /// The names of the include zones it has been in.
+    pub zones: Vec<str>
+    /// Not worth telling anybody about: it looks like something the user said was not there. An event that
+    /// was not low once stays so.
+    pub low: bool = false
+}
+
+/// How many events of a label an activity holds.
+@derive(Copy)
+pub struct LabelCount {
+    pub label: Label
+    pub count: u64
+}
+
+/// The events of one camera that follow each other within `QUIET_MS`.
+pub struct Activity {
+    /// Unique for the builder, from 1.
+    pub number: u64
+    pub started_ms: i64
+    /// The end of its last event; `.None` while it is open.
+    pub ended_ms: Option<i64>
+    /// A doorbell was pressed.
+    pub doorbell: bool
+    pub labels: Vec<LabelCount>
+    pub zones: Vec<str>
+    /// The highest score of its events.
+    pub score: f32
+    /// The number of the event that shows it best.
+    pub cover: u64
+    pub event_count: u64
+}
+
+/// Something the caller has to store. `new_best` says that the picture of this moment is now the event's
+/// best and worth keeping.
+pub enum Change {
+    ActivityOpened { activity: Activity }
+    ActivityUpdated { activity: Activity }
+    ActivityClosed { activity: Activity }
+    EventOpened { event: Event }
+    EventUpdated { event: Event, new_best: bool }
+    EventClosed { event: Event }
+}
+
+priv struct Open {
+    event: Event
+    quality: f32
+    cover: f32
+    reported_ms: i64
+    seen_ms: i64
+}
+
+/// The open events and activity of one camera.
+pub struct Events {
+    priv open: Vec<Open>
+    priv activity: Option<Activity>
+    priv cover: f32
+    priv quiet_since: i64
+    priv next_event: u64
+    priv next_activity: u64
+}
+
+/// A builder with nothing open.
+pub fn Events.new() -> Events {
+    Events { open: Vec.new(), activity: .None, cover: 0.0f32, quiet_since: 0i64, next_event: 1u64, next_activity: 1u64 }
+}
+
+/// How well a picture shows an object: its score, its size, its sharpness if known, and less when the
+/// each edge of the picture that may cut it off.
+pub fn picture_quality(score: f32, rect: Rect, sharpness: Option<f32>) -> f32 {
+    let size: f32 = 0.2f32 + fclamp(std.f32.sqrt(rect.area()), 0.0f32, 0.6f32)
+    let edge: f32 = 0.01f32
+    let whole: f32 = 1.0f32
+    if rect.x <= edge { whole *= 0.7f32 }
+    if rect.y <= edge { whole *= 0.7f32 }
+    if rect.x + rect.w >= 1.0f32 - edge { whole *= 0.7f32 }
+    if rect.y + rect.h >= 1.0f32 - edge { whole *= 0.7f32 }
+    let clear: f32 = match sharpness {
+        .Some(s) => 0.5f32 + 0.5f32 * fclamp(s / 20.0f32, 0.0f32, 1.0f32)
+        .None => 0.75f32
+    }
+    fclamp(score, 0.0f32, 1.0f32) * size * clear * whole
+}
+
+/// Whether a track is something an event should be about at this moment.
+priv fn eventful(t: Track, zones: Vec<Zone>) -> bool {
+    if !t.confirmed || t.missed != 0u32 { return false }
+    // A vehicle that was never seen moving is part of the scene.
+    if t.label.is_vehicle() && (!t.has_moved || t.stationary) { return false }
+    if t.stationary && t.seen_ms - t.moved_ms >= REST_MS { return false }
+    zones_allow(zones, t.rect, t.label)
+}
+
+priv fn add_name(mut names: Vec<str>, name: str) -> bool {
+    for known in names {
+        if known == name { return false }
+    }
+    names.push(name.clone())
+    true
+}
+
+priv fn visited(mut names: Vec<str>, zones: Vec<Zone>, rect: Rect, label: Label) -> bool {
+    let added: bool = false
+    let foot: Point = rect.foot()
+    let at: Point = Point { x: foot.x, y: fmin(foot.y, 0.999f32) }
+    for zone in zones {
+        if zone.kind == ZoneKind.Include && zone.applies(label) && polygon_contains(zone.corners.view_of(), at) {
+            if add_name(mut names, zone.name) { added = true }
+        }
+    }
+    added
+}
+
+priv fn copy_event(e: Event) -> Event {
+    Event {
+        number: e.number, activity: e.activity, track: e.track, label: e.label, score: e.score,
+        started_ms: e.started_ms, ended_ms: e.ended_ms, best_ms: e.best_ms, best: e.best,
+        path: e.path.clone(), zones: e.zones.clone(), low: e.low,
+    }
+}
+
+priv fn copy_activity(a: Activity) -> Activity {
+    Activity {
+        number: a.number, started_ms: a.started_ms, ended_ms: a.ended_ms, doorbell: a.doorbell,
+        labels: a.labels.clone(), zones: a.zones.clone(), score: a.score, cover: a.cover,
+        event_count: a.event_count,
+    }
+}
+
+/// Appends to the path where the object moved or a second passed, thinning a long path by half.
+priv fn follow(mut path: Vec<PathPoint>, time_ms: i64, rect: Rect) -> bool {
+    if !path.is_empty() {
+        let last: PathPoint = path[path.len() - 1u64]
+        let a: Point = last.rect.center()
+        let b: Point = rect.center()
+        let dx: f32 = b.x - a.x
+        let dy: f32 = b.y - a.y
+        if dx * dx + dy * dy < 0.0004f32 && time_ms - last.time_ms < 1000i64 { return false }
+    }
+    if path.len() >= MAX_PATH {
+        let kept: u64 = 0u64
+        for i in 0u64..path.len() {
+            if i % 2u64 == 0u64 {
+                path[kept] = path[i]
+                kept += 1
+            }
+        }
+        path.truncate(kept)
+    }
+    path.push(PathPoint { time_ms: time_ms, rect: rect })
+    true
+}
+
+/// Opens the activity of the camera if none is open and counts an event into it. Returns its number and
+/// whether it was opened now.
+priv fn join(mut events: Events, time_ms: i64, label: Label, score: f32, mut opened: bool) -> u64 {
+    opened = false
+    if events.activity is .None {
+        events.activity = .Some(Activity {
+            number: events.next_activity, started_ms: time_ms, ended_ms: .None, doorbell: false,
+            labels: Vec.new(), zones: Vec.new(), score: 0.0f32, cover: events.next_event, event_count: 0u64,
+        })
+        events.next_activity += 1
+        events.cover = 0.0f32
+        opened = true
+    }
+    let .Some(a) = std.mem.take(mut events.activity) else { return 0u64 }
+    // a sound is known a moment after it began
+    a.started_ms = std.num.min(a.started_ms, time_ms)
+    a.event_count += 1
+    a.score = fmax(a.score, score)
+    if label == Label.Doorbell { a.doorbell = true }
+    let counted: bool = false
+    for i in 0u64..a.labels.len() {
+        if a.labels[i].label == label {
+            a.labels[i].count += 1
+            counted = true
+        }
+    }
+    if !counted { a.labels.push(LabelCount { label: label, count: 1u64 }) }
+    let number: u64 = a.number
+    events.activity = .Some(move a)
+    number
+}
+
+/// Ends the open event at `index` and reports it.
+priv fn end(mut events: Events, index: u64, ended_ms: i64, mut changes: Vec<Change>) {
+    let .Some(one) = events.open.try_remove(index) else { return }
+    let Open { event, quality, cover, reported_ms, seen_ms } = move one
+    event.ended_ms = .Some(std.num.max(ended_ms, event.started_ms))
+    events.quiet_since = std.num.max(events.quiet_since, std.num.max(ended_ms, event.started_ms))
+    changes.push(.EventClosed { event: move event })
+}
+
+/// Follows the tracks of the picture captured at `time_ms` and appends what changed. `sharpness` holds one
+/// value per track, or nothing. `low` says per track whether it is nothing to tell about: an event begins
+/// with that, and a low event becomes an alert when its track is no longer low; a track without a value is
+/// not.
+///
+/// Call it for every picture, also without tracks, and from time to time when there are no pictures: it
+/// is what ends events and closes activities.
+pub fn observe(mut events: Events, time_ms: i64, tracks: [Track], sharpness: [f32], low: [bool], zones: Vec<Zone>, mut changes: Vec<Change>) {
+    close_quiet(mut events, time_ms, mut changes)
+
+    let i: u64 = 0u64
+    while i < events.open.len() {
+        if events.open[i].event.label.is_sound() {
+            // it goes on until `end_sound`
+            events.open[i].seen_ms = std.num.max(events.open[i].seen_ms, time_ms)
+            i += 1
+            continue
+        }
+        let number: u64 = events.open[i].event.track
+        let found: Option<Track> = .None
+        for t in tracks {
+            if t.id == number { found = .Some(t) }
+        }
+        let over: Option<i64> = match found {
+            .None => .Some(events.open[i].seen_ms)
+            .Some(t) => {
+                if t.label.is_vehicle() && t.stationary {
+                    .Some(t.moved_ms)
+                } else if t.stationary && t.seen_ms - t.moved_ms >= REST_MS {
+                    .Some(t.seen_ms)
+                } else if time_ms - t.seen_ms > MISSED_MS {
+                    .Some(t.seen_ms)
+                } else {
+                    .None
+                }
+            }
+        }
+        match over {
+            .Some(at) => end(mut events, i, at, mut changes)
+            .None => { i += 1 }
+        }
+    }
+
+    for n in 0u64..tracks.len() {
+        let t: Track = tracks[n]
+        let quiet: bool = n < low.len() && low[n]
+        if !eventful(t, zones) {
+            // it may have left every zone while it showed that it is real
+            if !quiet && t.confirmed && t.missed == 0u32 { wake(mut events, t.id, mut changes) }
+            continue
+        }
+        let clear: Option<f32> = if n < sharpness.len() { .Some(sharpness[n]) } else { .None }
+        let quality: f32 = picture_quality(t.score, t.rect, clear)
+        let at: u64 = events.open.len()
+        for k in 0u64..events.open.len() {
+            if events.open[k].event.track == t.id { at = k }
+        }
+        if at == events.open.len() {
+            start(mut events, time_ms, t, quality, quiet, zones, mut changes)
+        } else {
+            advance(mut events, at, time_ms, t, quality, quiet, zones, mut changes)
+        }
+    }
+}
+
+/// Makes the low event of a track an alert.
+priv fn wake(mut events: Events, track: u64, mut changes: Vec<Change>) {
+    for i in 0u64..events.open.len() {
+        if events.open[i].event.track != track || !events.open[i].event.low { continue }
+        events.open[i].event.low = false
+        changes.push(.EventUpdated { event: copy_event(events.open[i].event), new_best: false })
+    }
+}
+
+priv fn start(mut events: Events, time_ms: i64, t: Track, quality: f32, quiet: bool, zones: Vec<Zone>, mut changes: Vec<Change>) {
+    let opened: bool = false
+    let activity: u64 = join(mut events, time_ms, t.label, t.score, mut opened)
+    let event: Event = Event {
+        number: events.next_event, activity: activity, track: t.id, label: t.label, score: t.score,
+        started_ms: time_ms, ended_ms: .None, best_ms: time_ms, best: t.rect,
+        path: Vec.new(), zones: Vec.new(), low: quiet,
+    }
+    events.next_event += 1
+    let _ = follow(mut event.path, time_ms, t.rect)
+    let _ = visited(mut event.zones, zones, t.rect, t.label)
+    let .Some(a) = std.mem.take(mut events.activity) else { return }
+    for name in event.zones { let _ = add_name(mut a.zones, name) }
+    if quality > events.cover {
+        events.cover = quality
+        a.cover = event.number
+    }
+    if opened {
+        changes.push(.ActivityOpened { activity: copy_activity(a) })
+    } else {
+        changes.push(.ActivityUpdated { activity: copy_activity(a) })
+    }
+    events.activity = .Some(move a)
+    changes.push(.EventOpened { event: copy_event(event) })
+    events.open.push(Open { event: move event, quality: quality, cover: quality, reported_ms: time_ms, seen_ms: time_ms })
+}
+
+priv fn advance(mut events: Events, at: u64, time_ms: i64, t: Track, quality: f32, quiet: bool, zones: Vec<Zone>, mut changes: Vec<Change>) {
+    let .Some(one) = events.open.try_remove(at) else { return }
+    one.seen_ms = time_ms
+    let woke: bool = one.event.low && !quiet
+    if woke { one.event.low = false }
+    let entered: bool = visited(mut one.event.zones, zones, t.rect, t.label)
+    let renamed: bool = one.event.label != t.label
+    let _ = follow(mut one.event.path, time_ms, t.rect)
+    one.event.score = fmax(one.event.score, t.score)
+    // Only a clearly better picture is worth keeping in place of the one already kept.
+    let better: bool = quality > one.quality * 1.1f32
+    if better {
+        one.quality = quality
+        one.event.best_ms = time_ms
+        one.event.best = t.rect
+    }
+    if events.activity is .Some(_) {
+        let .Some(a) = std.mem.take(mut events.activity) else { return }
+        let changed: bool = false
+        if renamed { relabel(mut a, one.event.label, t.label) }
+        for name in one.event.zones {
+            if add_name(mut a.zones, name) { changed = true }
+        }
+        a.score = fmax(a.score, t.score)
+        if better && quality > events.cover * 1.1f32 {
+            events.cover = quality
+            a.cover = one.event.number
+            changed = true
+        }
+        if changed || renamed { changes.push(.ActivityUpdated { activity: copy_activity(a) }) }
+        events.activity = .Some(move a)
+    }
+    one.event.label = t.label
+    if better || entered || renamed || woke || time_ms - one.reported_ms >= UPDATE_MS {
+        one.reported_ms = time_ms
+        changes.push(.EventUpdated { event: copy_event(one.event), new_best: better })
+    }
+    events.open.push(move one)
+}
+
+/// Moves one event of an activity from one label to another.
+priv fn relabel(mut a: Activity, from: Label, to: Label) {
+    let i: u64 = 0u64
+    while i < a.labels.len() {
+        if a.labels[i].label == from {
+            a.labels[i].count -= 1
+            if a.labels[i].count == 0u64 {
+                let _ = a.labels.try_remove(i)
+                continue
+            }
+        }
+        i += 1
+    }
+    for k in 0u64..a.labels.len() {
+        if a.labels[k].label == to {
+            a.labels[k].count += 1
+            return
+        }
+    }
+    a.labels.push(LabelCount { label: to, count: 1u64 })
+}
+
+priv fn close_quiet(mut events: Events, time_ms: i64, mut changes: Vec<Change>) {
+    if !events.open.is_empty() || events.activity is .None { return }
+    if time_ms - events.quiet_since < QUIET_MS { return }
+    let .Some(a) = std.mem.take(mut events.activity) else { return }
+    a.ended_ms = .Some(events.quiet_since)
+    changes.push(.ActivityClosed { activity: move a })
+}
+
+/// Reports a new event that follows no track, and returns it.
+priv fn enter(mut events: Events, time_ms: i64, ended_ms: Option<i64>, label: Label, score: f32, best: Rect, mut changes: Vec<Change>) -> Event {
+    close_quiet(mut events, time_ms, mut changes)
+    let opened: bool = false
+    let activity: u64 = join(mut events, time_ms, label, score, mut opened)
+    let event: Event = Event {
+        number: events.next_event, activity: activity, track: 0u64, label: label, score: score,
+        started_ms: time_ms, ended_ms: ended_ms, best_ms: time_ms, best: best,
+        path: Vec.new(), zones: Vec.new(),
+    }
+    events.next_event += 1
+    if std.mem.take(mut events.activity) is .Some(a) {
+        if opened {
+            changes.push(.ActivityOpened { activity: copy_activity(a) })
+        } else {
+            changes.push(.ActivityUpdated { activity: copy_activity(a) })
+        }
+        events.activity = .Some(move a)
+    }
+    changes.push(.EventOpened { event: copy_event(event) })
+    event
+}
+
+/// A press of the doorbell: an event that starts and ends at `time_ms`.
+pub fn press_doorbell(mut events: Events, time_ms: i64, mut changes: Vec<Change>) {
+    let event: Event = enter(mut events, time_ms, .Some(time_ms), Label.Doorbell, 1.0f32, FULL, mut changes)
+    events.quiet_since = std.num.max(events.quiet_since, time_ms)
+    changes.push(.EventClosed { event: move event })
+}
+
+/// A sound began at `time_ms`. Its event goes on until `end_sound`; while it does, the same sound does not
+/// begin again.
+pub fn begin_sound(mut events: Events, time_ms: i64, label: Label, score: f32, mut changes: Vec<Change>) {
+    for one in events.open {
+        if one.event.label == label && one.event.track == 0u64 { return }
+    }
+    let nowhere: Rect = Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+    let event: Event = enter(mut events, time_ms, .None, label, score, nowhere, mut changes)
+    events.open.push(Open { event: move event, quality: 0.0f32, cover: 0.0f32, reported_ms: time_ms, seen_ms: time_ms })
+}
+
+/// The sound stopped at `time_ms`. Nothing happens when it was not going on.
+pub fn end_sound(mut events: Events, time_ms: i64, label: Label, mut changes: Vec<Change>) {
+    for i in 0u64..events.open.len() {
+        if events.open[i].event.label == label && events.open[i].event.track == 0u64 {
+            end(mut events, i, time_ms, mut changes)
+            return
+        }
+    }
+}
+
+/// A change of video stream or tracker ends its tracks. The listener has
+/// its own stream and sends a separate end for each sound.
+pub fn finish_video(mut events: Events, mut changes: Vec<Change>) {
+    let i = 0u64
+    while i < events.open.len() {
+        if events.open[i].event.label.is_sound() {
+            i += 1
+        } else {
+            let seen = events.open[i].seen_ms
+            end(mut events, i, seen, mut changes)
+        }
+    }
+    if events.open.is_empty() { finish(mut events, mut changes) }
+}
+
+/// Ends every open event and closes the activity, as when the camera is removed or the program stops.
+pub fn finish(mut events: Events, mut changes: Vec<Change>) {
+    while !events.open.is_empty() {
+        let seen: i64 = events.open[0].seen_ms
+        end(mut events, 0u64, seen, mut changes)
+    }
+    if events.activity is .Some(_) {
+        let .Some(a) = std.mem.take(mut events.activity) else { return }
+        a.ended_ms = .Some(events.quiet_since)
+        changes.push(.ActivityClosed { activity: move a })
+    }
+    // What comes after may be earlier in time, when the clock of the camera jumped back.
+    events.quiet_since = 0i64
+}

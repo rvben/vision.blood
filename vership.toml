@@ -1,0 +1,8 @@
+[checks]
+lint_command = "make lint"
+test_command = "make test example"
+
+[[version_files]]
+glob = "README.md"
+search = "@v{prev}"
+replace = "@v{version}"

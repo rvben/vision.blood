@@ -1,0 +1,486 @@
+/// Model input from I420 pictures: letterboxed or stretched parts of a picture, and affine warps, written
+/// as planar `f32` into a buffer the caller keeps.
+namespace vision
+
+/// The colour matrix of a picture.
+@derive(Copy, Eq)
+pub enum Matrix {
+    Bt601
+    Bt709
+}
+
+/// How the three planes of an I420 picture are laid out.
+@derive(Copy)
+pub struct Layout {
+    pub width: u64
+    pub height: u64
+    /// Bytes from one luma row to the next.
+    pub y_stride: u64
+    /// Bytes from one chroma row to the next, in both chroma planes.
+    pub c_stride: u64
+    pub matrix: Matrix
+    /// Luma and chroma use 0 to 255 rather than 16 to 235 and 16 to 240.
+    pub full_range: bool
+}
+
+/// Rows without padding, BT.601 limited range.
+pub fn packed_layout(width: u64, height: u64) -> Layout {
+    Layout {
+        width: width,
+        height: height,
+        y_stride: width,
+        c_stride: (width + 1u64) / 2u64,
+        matrix: Matrix.Bt601,
+        full_range: false,
+    }
+}
+
+priv fn check_planes(y: [u8], u: [u8], v: [u8], layout: Layout) fails { Invalid } {
+    let width: u64 = layout.width
+    let height: u64 = layout.height
+    if width == 0u64 || height == 0u64 || width > MAX_SIDE || height > MAX_SIDE {
+        fail Invalid { message: "the picture is empty or too large" }
+    }
+    let cw: u64 = (width + 1u64) / 2u64
+    let ch: u64 = (height + 1u64) / 2u64
+    if layout.y_stride < width || layout.y_stride > 4u64 * MAX_SIDE || layout.c_stride < cw || layout.c_stride > 4u64 * MAX_SIDE {
+        fail Invalid { message: "a row stride does not fit the width" }
+    }
+    let chroma: u64 = layout.c_stride * (ch - 1u64) + cw
+    if y.len() < layout.y_stride * (height - 1u64) + width || u.len() < chroma || v.len() < chroma {
+        fail Invalid { message: "a plane is shorter than the picture" }
+    }
+}
+
+/// Where a part of the picture goes in the model input.
+@derive(Copy, Eq)
+pub enum Fit {
+    /// Keeps the shape and centres it.
+    Center
+    /// Keeps the shape and puts it at the top left.
+    TopLeft
+    /// Fills the input, changing the shape.
+    Stretch
+}
+
+/// What a model wants as input: planes of `(pixel - mean) * scale`, pixels 0 to 255.
+@derive(Copy)
+pub struct Spec {
+    pub width: u64
+    pub height: u64
+    /// Blue, green, red instead of red, green, blue.
+    pub bgr: bool
+    /// Per channel of the input, in its own order.
+    pub mean: [f32; 3]
+    pub scale: [f32; 3]
+    /// The pixel value of the part the picture does not cover.
+    pub pad: f32
+    pub fit: Fit
+    /// Whether a part smaller than the input is enlarged.
+    pub enlarge: bool
+}
+
+/// The input of RTMDet-tiny.
+pub fn rtmdet_spec() -> Spec {
+    Spec {
+        width: 640, height: 640, bgr: false,
+        mean: [0.0f32; 3], scale: [1.0f32 / 255.0f32; 3],
+        pad: 127.5f32, fit: Fit.Center, enlarge: true,
+    }
+}
+
+/// The input of the YuNet face detector (2023mar), which is 640 by 640.
+pub fn yunet_spec() -> Spec {
+    Spec {
+        width: 640, height: 640, bgr: true,
+        mean: [0.0f32; 3], scale: [1.0f32; 3],
+        pad: 0.0f32, fit: Fit.TopLeft, enlarge: false,
+    }
+}
+
+/// The input of face-reidentification-retail-0095, to be filled by `align_face`.
+pub fn face_embed_spec() -> Spec {
+    Spec {
+        width: 128, height: 128, bgr: true,
+        mean: [0.0f32; 3], scale: [1.0f32; 3],
+        pad: 0.0f32, fit: Fit.Stretch, enlarge: true,
+    }
+}
+
+/// The input of OSNet x0.25.
+pub fn osnet_spec() -> Spec {
+    Spec {
+        width: 128, height: 256, bgr: false,
+        mean: [123.675f32, 116.28f32, 103.53f32],
+        scale: [1.0f32 / 58.395f32, 1.0f32 / 57.12f32, 1.0f32 / 57.375f32],
+        pad: 127.5f32, fit: Fit.Stretch, enlarge: true,
+    }
+}
+
+/// How model pixels relate to the picture.
+@derive(Copy)
+pub struct Placement {
+    /// The part of the picture that was used, in picture pixels.
+    pub left: f32
+    pub top: f32
+    pub width: f32
+    pub height: f32
+    /// Model pixels per picture pixel.
+    pub scale_x: f32
+    pub scale_y: f32
+    /// Where that part starts in the model input.
+    pub offset_x: f32
+    pub offset_y: f32
+    pub picture_width: f32
+    pub picture_height: f32
+}
+
+/// A point in model input pixels, as fractions of the picture.
+pub fn Placement.point(p: Placement, x: f32, y: f32) -> Point {
+    Point {
+        x: (p.left + (x - p.offset_x) / p.scale_x) / p.picture_width,
+        y: (p.top + (y - p.offset_y) / p.scale_y) / p.picture_height,
+    }
+}
+
+/// Two corners in model input pixels, as a box of the picture, cut to the picture.
+pub fn Placement.rect(p: Placement, left: f32, top: f32, right: f32, bottom: f32) -> Rect {
+    let a: Point = p.point(left, top)
+    let b: Point = p.point(right, bottom)
+    Rect { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y }.clamped()
+}
+
+/// The sample positions of one axis and one line of samples, kept between pictures so that preparing one
+/// allocates nothing.
+pub struct Preparer {
+    priv low: Vec<u64>
+    priv high: Vec<u64>
+    priv weight: Vec<f32>
+    /// The chroma sample of each column.
+    priv near: Vec<u64>
+    priv luma: Vec<f32>
+    priv cb: Vec<f32>
+    priv cr: Vec<f32>
+}
+
+/// Scratch for `prepare`.
+pub fn Preparer.new() -> Preparer {
+    Preparer {
+        low: Vec.new(), high: Vec.new(), weight: Vec.new(), near: Vec.new(),
+        luma: Vec.new(), cb: Vec.new(), cr: Vec.new(),
+    }
+}
+
+/// The conversion of one picture's colours.
+@derive(Copy)
+priv struct Colors {
+    y_offset: f32
+    y_scale: f32
+    rv: f32
+    gu: f32
+    gv: f32
+    bu: f32
+}
+
+priv fn colors(layout: Layout) -> Colors {
+    let kr: f32 = if layout.matrix is .Bt601 { 0.299f32 } else { 0.2126f32 }
+    let kb: f32 = if layout.matrix is .Bt601 { 0.114f32 } else { 0.0722f32 }
+    let kg: f32 = 1.0f32 - kr - kb
+    let cs: f32 = if layout.full_range { 1.0f32 } else { 255.0f32 / 224.0f32 }
+    Colors {
+        y_offset: if layout.full_range { 0.0f32 } else { 16.0f32 },
+        y_scale: if layout.full_range { 1.0f32 } else { 255.0f32 / 219.0f32 },
+        rv: 2.0f32 * (1.0f32 - kr) * cs,
+        gu: 2.0f32 * kb * (1.0f32 - kb) / kg * cs,
+        gv: 2.0f32 * kr * (1.0f32 - kr) / kg * cs,
+        bu: 2.0f32 * (1.0f32 - kb) * cs,
+    }
+}
+
+/// Sizes `out` to `len` values, keeping its storage.
+priv fn size_to(mut out: Vec<f32>, len: u64) {
+    if out.len() == len { return }
+    out.clear()
+    out.reserve(len)
+    for _ in 0u64..len { out.push(0.0f32) }
+}
+
+/// Sizes `out` to the three planes of `spec` and fills them with the padding, except the rectangle that
+/// the picture is written to afterwards.
+priv fn fill_padding(spec: Spec, left: u64, top: u64, width: u64, height: u64, mut out: Vec<f32>) {
+    let area: u64 = spec.width * spec.height
+    size_to(mut out, area * 3u64)
+    for c in 0u64..3u64 {
+        let value: f32 = (spec.pad - spec.mean[c]) * spec.scale[c]
+        for j in 0u64..spec.height {
+            let row: u64 = c * area + j * spec.width
+            if j < top || j >= top + height {
+                fill(mut out[row..row + spec.width], value)
+            } else {
+                fill(mut out[row..row + left], value)
+                fill(mut out[row + left + width..row + spec.width], value)
+            }
+        }
+    }
+}
+
+priv fn fill(mut out: [f32], value: f32) {
+    for x in mut out { x = value }
+}
+
+// A stream that already fits the detector needs only the 4:2:0 chroma expansion.
+priv fn unscaled_row(y: [u8], u: [u8], v: [u8], mut luma: [f32], mut cb: [f32], mut cr: [f32]) {
+    for i in 0u64..y.len() {
+        luma[i] = y[i].to_f32()
+        cb[i] = u[i / 2u64].to_f32()
+        cr[i] = v[i / 2u64].to_f32()
+    }
+}
+
+/// Writes one line of one plane: `(luma + by_cb * cb + by_cr * cr - mean) * scale`, with the colour kept
+/// within 0 to 255. Cutting the inputs to the length of `out` first lets the compiler calculate several
+/// pixels at once.
+priv fn convert_row(mut out: [f32], luma: [f32], cb: [f32], cr: [f32], colors: Colors, by_cb: f32, by_cr: f32, mean: f32, scale: f32) {
+    let n: u64 = out.len()
+    let ys: [f32] = luma[0u64..n]
+    let us: [f32] = cb[0u64..n]
+    let vs: [f32] = cr[0u64..n]
+    let y_offset: f32 = colors.y_offset
+    let y_scale: f32 = colors.y_scale
+    for i in 0u64..n {
+        let value: f32 = (ys[i] - y_offset) * y_scale + by_cb * (us[i] - 128.0f32) + by_cr * (vs[i] - 128.0f32)
+        out[i] = (fclamp(value, 0.0f32, 255.0f32) - mean) * scale
+    }
+}
+
+/// Writes one converted pixel at position `at` of the planes.
+@inline
+priv fn put(mut out: [f32], at: u64, area: u64, spec: Spec, colors: Colors, luma: f32, cb: f32, cr: f32) {
+    let l: f32 = (luma - colors.y_offset) * colors.y_scale
+    let u: f32 = cb - 128.0f32
+    let v: f32 = cr - 128.0f32
+    let red: f32 = fclamp(l + colors.rv * v, 0.0f32, 255.0f32)
+    let green: f32 = fclamp(l - colors.gu * u - colors.gv * v, 0.0f32, 255.0f32)
+    let blue: f32 = fclamp(l + colors.bu * u, 0.0f32, 255.0f32)
+    let first: f32 = if spec.bgr { blue } else { red }
+    let third: f32 = if spec.bgr { red } else { blue }
+    out[at] = (first - spec.mean[0]) * spec.scale[0]
+    out[area + at] = (green - spec.mean[1]) * spec.scale[1]
+    out[2u64 * area + at] = (third - spec.mean[2]) * spec.scale[2]
+}
+
+priv fn check_spec(spec: Spec) fails { Invalid } {
+    if spec.width == 0u64 || spec.height == 0u64 || spec.width > 4096u64 || spec.height > 4096u64 {
+        fail Invalid { message: "the model input size is empty or too large" }
+    }
+}
+
+/// Writes the part `part` of the picture as model input into `out` and says where it went.
+///
+/// Luma is interpolated between pixels; chroma takes the nearest sample. `out` keeps its storage from
+/// one call to the next.
+pub fn prepare(mut preparer: Preparer, y: [u8], u: [u8], v: [u8], layout: Layout, part: Rect, spec: Spec, mut out: Vec<f32>) -> Placement fails { Invalid } {
+    check_planes(y, u, v, layout)?
+    check_spec(spec)?
+    let inside: Rect = part.clamped()
+    let pw: f32 = layout.width.to_f32()
+    let ph: f32 = layout.height.to_f32()
+    let left: f32 = inside.x * pw
+    let top: f32 = inside.y * ph
+    let width: f32 = inside.w * pw
+    let height: f32 = inside.h * ph
+    if !(width >= 1.0f32 && height >= 1.0f32) { fail Invalid { message: "the part is smaller than a pixel" } }
+
+    let sx: f32 = spec.width.to_f32() / width
+    let sy: f32 = spec.height.to_f32() / height
+    if spec.fit != Fit.Stretch {
+        let both: f32 = fmin(sx, sy)
+        let used: f32 = if spec.enlarge { both } else { fmin(both, 1.0f32) }
+        sx = used
+        sy = used
+    }
+    let inner_w: u64 = std.num.clamp((width * sx + 0.001f32).to_u64(), 1u64, spec.width)
+    let inner_h: u64 = std.num.clamp((height * sy + 0.001f32).to_u64(), 1u64, spec.height)
+    let offset_x: u64 = if spec.fit == Fit.Center { (spec.width - inner_w) / 2u64 } else { 0u64 }
+    let offset_y: u64 = if spec.fit == Fit.Center { (spec.height - inner_h) / 2u64 } else { 0u64 }
+    let placement: Placement = Placement {
+        left: left, top: top, width: width, height: height,
+        scale_x: sx, scale_y: sy,
+        offset_x: offset_x.to_f32(), offset_y: offset_y.to_f32(),
+        picture_width: pw, picture_height: ph,
+    }
+    fill_padding(spec, offset_x, offset_y, inner_w, inner_h, mut out)
+
+    // Output pixel centres map to picture pixel centres.
+    let direct = sx == 1.0f32 && sy == 1.0f32 && left == 0.0f32 && top == 0.0f32
+    preparer.low.clear()
+    preparer.high.clear()
+    preparer.weight.clear()
+    preparer.near.clear()
+    if !direct {
+        let last_x: f32 = (layout.width - 1u64).to_f32()
+        for i in 0u64..inner_w {
+            let at: f32 = fclamp(left + (i.to_f32() + 0.5f32) / sx - 0.5f32, 0.0f32, last_x)
+            let low: u64 = at.to_u64()
+            let high: u64 = std.num.min(low + 1u64, layout.width - 1u64)
+            let fx: f32 = at - low.to_f32()
+            preparer.low.push(low)
+            preparer.high.push(high)
+            preparer.weight.push(fx)
+            preparer.near.push((if fx < 0.5f32 { low } else { high }) / 2u64)
+        }
+    }
+
+    size_to(mut preparer.luma, inner_w)
+    size_to(mut preparer.cb, inner_w)
+    size_to(mut preparer.cr, inner_w)
+
+    let conversion: Colors = colors(layout)
+    let area: u64 = spec.width * spec.height
+    let first: u64 = if spec.bgr { 2u64 } else { 0u64 }
+    let last_y: f32 = (layout.height - 1u64).to_f32()
+    for j in 0u64..inner_h {
+        let at: f32 = fclamp(top + (j.to_f32() + 0.5f32) / sy - 0.5f32, 0.0f32, last_y)
+        let low: u64 = at.to_u64()
+        let high: u64 = std.num.min(low + 1u64, layout.height - 1u64)
+        let fy: f32 = at - low.to_f32()
+        let above: [u8] = y[low * layout.y_stride..low * layout.y_stride + layout.width]
+        let below: [u8] = y[high * layout.y_stride..high * layout.y_stride + layout.width]
+        let chroma_row: u64 = (if fy < 0.5f32 { low } else { high }) / 2u64 * layout.c_stride
+        if direct {
+            let len = (inner_w + 1u64) / 2u64
+            unscaled_row(above[0u64..inner_w], u[chroma_row..chroma_row + len], v[chroma_row..chroma_row + len],
+                mut preparer.luma.view_of_mut(), mut preparer.cb.view_of_mut(), mut preparer.cr.view_of_mut())
+        } else {
+            for i in 0u64..inner_w {
+                let a: u64 = preparer.low[i]
+                let b: u64 = preparer.high[i]
+                let fx: f32 = preparer.weight[i]
+                let upper: f32 = above[a].to_f32() + (above[b].to_f32() - above[a].to_f32()) * fx
+                let lower: f32 = below[a].to_f32() + (below[b].to_f32() - below[a].to_f32()) * fx
+                preparer.luma[i] = upper + (lower - upper) * fy
+                let chroma: u64 = chroma_row + preparer.near[i]
+                preparer.cb[i] = u[chroma].to_f32()
+                preparer.cr[i] = v[chroma].to_f32()
+            }
+        }
+        // Red, green and blue; the model wants them in this order or the other way round.
+        let row: u64 = (offset_y + j) * spec.width + offset_x
+        for c in 0u64..3u64 {
+            let plane: u64 = if c == 1u64 { 1u64 } else if c == 0u64 { first } else { 2u64 - first }
+            let start: u64 = plane * area + row
+            let by_cb: f32 = if c == 0u64 { 0.0f32 } else if c == 1u64 { -conversion.gu } else { conversion.bu }
+            let by_cr: f32 = if c == 0u64 { conversion.rv } else if c == 1u64 { -conversion.gv } else { 0.0f32 }
+            convert_row(mut out[start..start + inner_w], preparer.luma.view_of(), preparer.cb.view_of(), preparer.cr.view_of(),
+                conversion, by_cb, by_cr, spec.mean[plane], spec.scale[plane])
+        }
+    }
+    placement
+}
+
+/// A mapping from output pixels to picture pixels: `x = a*i + b*j + c`, `y = d*i + e*j + f`, with pixel
+/// centres at whole numbers.
+@derive(Copy)
+pub struct Affine {
+    pub a: f32
+    pub b: f32
+    pub c: f32
+    pub d: f32
+    pub e: f32
+    pub f: f32
+}
+
+/// Writes the picture as seen through `map` as model input into `out`. Pixels that fall outside the
+/// picture get the padding value.
+pub fn warp(y: [u8], u: [u8], v: [u8], layout: Layout, map: Affine, spec: Spec, mut out: Vec<f32>) fails { Invalid } {
+    check_planes(y, u, v, layout)?
+    check_spec(spec)?
+    fill_padding(spec, 0u64, 0u64, 0u64, 0u64, mut out)
+    let conversion: Colors = colors(layout)
+    let area: u64 = spec.width * spec.height
+    let planes: [f32] = out.view_of_mut()
+    let last_x: f32 = (layout.width - 1u64).to_f32()
+    let last_y: f32 = (layout.height - 1u64).to_f32()
+    for j in 0u64..spec.height {
+        for i in 0u64..spec.width {
+            let x: f32 = map.a * i.to_f32() + map.b * j.to_f32() + map.c
+            let w: f32 = map.d * i.to_f32() + map.e * j.to_f32() + map.f
+            if !(x > -0.5f32 && x < last_x + 0.5f32 && w > -0.5f32 && w < last_y + 0.5f32) { continue }
+            let cx: f32 = fclamp(x, 0.0f32, last_x)
+            let cy: f32 = fclamp(w, 0.0f32, last_y)
+            let x0: u64 = cx.to_u64()
+            let y0: u64 = cy.to_u64()
+            let x1: u64 = std.num.min(x0 + 1u64, layout.width - 1u64)
+            let y1: u64 = std.num.min(y0 + 1u64, layout.height - 1u64)
+            let fx: f32 = cx - x0.to_f32()
+            let fy: f32 = cy - y0.to_f32()
+            let p00: f32 = y[y0 * layout.y_stride + x0].to_f32()
+            let p01: f32 = y[y0 * layout.y_stride + x1].to_f32()
+            let p10: f32 = y[y1 * layout.y_stride + x0].to_f32()
+            let p11: f32 = y[y1 * layout.y_stride + x1].to_f32()
+            let upper: f32 = p00 + (p01 - p00) * fx
+            let lower: f32 = p10 + (p11 - p10) * fx
+            let chroma: u64 = (if fy < 0.5f32 { y0 } else { y1 }) / 2u64 * layout.c_stride
+                + (if fx < 0.5f32 { x0 } else { x1 }) / 2u64
+            put(mut planes, j * spec.width + i, area, spec, conversion, upper + (lower - upper) * fy, u[chroma].to_f32(), v[chroma].to_f32())
+        }
+    }
+}
+
+/// A crop around a moving region, so that a small object is seen larger by the detector.
+///
+/// The crop is square in picture pixels, `margin` times the longer side of the region but at least
+/// `min_side` pixels, and lies inside the picture; where the picture is smaller than that, the crop is as
+/// wide or high as the picture.
+pub fn square_crop(part: Rect, width: u64, height: u64, margin: f32, min_side: u64) -> Rect {
+    if width == 0u64 || height == 0u64 { return FULL }
+    let pw: f32 = width.to_f32()
+    let ph: f32 = height.to_f32()
+    let inside: Rect = part.clamped()
+    let side: f32 = fmax(fmax(inside.w * pw, inside.h * ph) * fclamp(margin, 1.0f32, 10.0f32), min_side.to_f32())
+    let w: f32 = fmin(side, pw) / pw
+    let h: f32 = fmin(side, ph) / ph
+    let middle: Point = inside.center()
+    Rect {
+        x: fclamp(middle.x - w * 0.5f32, 0.0f32, 1.0f32 - w),
+        y: fclamp(middle.y - h * 0.5f32, 0.0f32, 1.0f32 - h),
+        w: w,
+        h: h,
+    }
+}
+
+/// How sharp the luma inside `part` is: the mean size of its second difference, sampled at no more than
+/// about 4096 places. 0 for a flat or unusably small part.
+pub fn sharpness(y: [u8], layout: Layout, part: Rect) -> f32 {
+    let inside: Rect = part.clamped()
+    let width: u64 = layout.width
+    let height: u64 = layout.height
+    if width < 3u64 || height < 3u64 || width > MAX_SIDE || height > MAX_SIDE { return 0.0f32 }
+    if layout.y_stride < width || layout.y_stride > 4u64 * MAX_SIDE || y.len() < layout.y_stride * (height - 1u64) + width {
+        return 0.0f32
+    }
+    let x0: u64 = std.num.max((inside.x * width.to_f32()).to_u64(), 1u64)
+    let y0: u64 = std.num.max((inside.y * height.to_f32()).to_u64(), 1u64)
+    let x1: u64 = std.num.min(((inside.x + inside.w) * width.to_f32()).to_u64(), width - 1u64)
+    let y1: u64 = std.num.min(((inside.y + inside.h) * height.to_f32()).to_u64(), height - 1u64)
+    if x1 <= x0 || y1 <= y0 { return 0.0f32 }
+    let step_x: u64 = std.num.max((x1 - x0) / 64u64, 1u64)
+    let step_y: u64 = std.num.max((y1 - y0) / 64u64, 1u64)
+    let total: u64 = 0u64
+    let count: u64 = 0u64
+    let row: u64 = y0
+    while row < y1 {
+        let col: u64 = x0
+        while col < x1 {
+            let at: u64 = row * layout.y_stride + col
+            let around: i32 = y[at - 1u64].to_i32() + y[at + 1u64].to_i32()
+                + y[at - layout.y_stride].to_i32() + y[at + layout.y_stride].to_i32()
+            let second: i32 = 4i32 * y[at].to_i32() - around
+            total += (if second < 0i32 { -second } else { second }).to_u64()
+            count += 1
+            col += step_x
+        }
+        row += step_y
+    }
+    total.to_f32() / count.to_f32()
+}

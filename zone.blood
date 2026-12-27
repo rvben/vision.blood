@@ -1,0 +1,206 @@
+/// Zones: polygons that include or exclude, and which objects stand in them.
+namespace vision
+
+/// Whether a point lies in a polygon, by the number of edges a ray from it crosses. Fewer than three
+/// corners enclose nothing.
+pub fn polygon_contains(corners: [Point], p: Point) -> bool {
+    let n: u64 = corners.len()
+    if n < 3u64 { return false }
+    let inside: bool = false
+    let j: u64 = n - 1u64
+    for i in 0u64..n {
+        let a: Point = corners[i]
+        let b: Point = corners[j]
+        if (a.y > p.y) != (b.y > p.y) {
+            if p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+/// What a zone does with the objects in it.
+@derive(Copy, Eq)
+pub enum ZoneKind {
+    /// Where objects of its labels matter: with such a zone for a label, that label counts only inside one.
+    Include
+    /// Where objects of its labels are ignored.
+    Exclude
+}
+
+/// A part of one camera's picture.
+pub struct Zone {
+    pub name: str
+    pub corners: Vec<Point>
+    pub kind: ZoneKind
+    /// The labels it is about; empty for all.
+    pub labels: Vec<Label>
+    /// Staying this long is reported as loitering; 0 for never.
+    pub loiter_ms: i64
+}
+
+/// Whether the zone is about this label.
+pub fn Zone.applies(zone: Zone, label: Label) -> bool {
+    zone.labels.is_empty() || zone.labels.contains(label)
+}
+
+/// Whether an object with this box counts at all: the middle of its lower edge is in no exclude zone of its
+/// label, and in an include zone of its label if there is any.
+pub fn zones_allow(zones: Vec<Zone>, rect: Rect, label: Label) -> bool {
+    let foot: Point = rect.foot()
+    // A box that ends at the lower edge of the picture stands in a zone drawn to that edge.
+    let at: Point = Point { x: foot.x, y: fmin(foot.y, 0.999f32) }
+    let wanted: bool = false
+    let found: bool = false
+    for zone in zones {
+        if !zone.applies(label) { continue }
+        let holds: bool = polygon_contains(zone.corners.view_of(), at)
+        match zone.kind {
+            .Exclude => { if holds { return false } }
+            .Include => {
+                wanted = true
+                if holds { found = true }
+            }
+        }
+    }
+    !wanted || found
+}
+
+/// The polygons that motion can ignore: the exclude zones that are about every label.
+pub fn motion_mask(zones: Vec<Zone>) -> Vec<Vec<Point>> {
+    let out: Vec<Vec<Point>> = Vec.new()
+    for zone in zones {
+        if zone.kind == ZoneKind.Exclude && zone.labels.is_empty() { out.push(zone.corners.clone()) }
+    }
+    out
+}
+
+/// Pictures in a row inside a zone before an object has entered it.
+priv const ENTER_AFTER: u32 = 2
+
+/// Pictures in a row outside before it has left.
+priv const LEAVE_AFTER: u32 = 3
+
+/// What happened to an object and a zone.
+@derive(Copy, Eq)
+pub enum ZoneEvent {
+    Entered
+    Loitering
+    Left
+}
+
+/// One object entering, staying in or leaving one zone.
+@derive(Copy)
+pub struct ZoneChange {
+    pub track: u64
+    /// The position of the zone in the list given to `update_zones`.
+    pub zone: u64
+    pub label: Label
+    pub event: ZoneEvent
+    pub time_ms: i64
+    /// When it entered.
+    pub since_ms: i64
+}
+
+@derive(Copy)
+priv struct Stay {
+    track: u64
+    zone: u64
+    label: Label
+    inside: bool
+    reported: bool
+    in_count: u32
+    out_count: u32
+    since_ms: i64
+    seen: bool
+}
+
+/// Which object is in which zone, for one camera.
+pub struct ZoneWatch {
+    priv stays: Vec<Stay>
+}
+
+/// A watch that has seen no object.
+pub fn ZoneWatch.new() -> ZoneWatch {
+    ZoneWatch { stays: Vec.new() }
+}
+
+/// Whether the object has entered and not left the zone.
+pub fn ZoneWatch.inside(watch: ZoneWatch, track: u64, zone: u64) -> bool {
+    for stay in watch.stays {
+        if stay.track == track && stay.zone == zone { return stay.inside }
+    }
+    false
+}
+
+/// Follows the confirmed tracks through the zones and appends to `changes`. A track that is no longer in
+/// `tracks` leaves its zones. The list of zones must keep its order between calls; after changing it,
+/// start a new watch.
+pub fn update_zones(mut watch: ZoneWatch, zones: Vec<Zone>, time_ms: i64, tracks: [Track], mut changes: Vec<ZoneChange>) {
+    for stay in mut watch.stays { stay.seen = false }
+    for track in tracks {
+        if !track.confirmed { continue }
+        let foot: Point = track.rect.foot()
+        let at: Point = Point { x: foot.x, y: fmin(foot.y, 0.999f32) }
+        for z in 0u64..zones.len() {
+            if zones[z].kind != ZoneKind.Include || !zones[z].applies(track.label) { continue }
+            let found: u64 = watch.stays.len()
+            for i in 0u64..watch.stays.len() {
+                if watch.stays[i].track == track.id && watch.stays[i].zone == z { found = i }
+            }
+            // A track that was not seen in this picture neither enters nor leaves.
+            if track.missed > 0u32 {
+                if found < watch.stays.len() { watch.stays[found].seen = true }
+                continue
+            }
+            let holds: bool = polygon_contains(zones[z].corners.view_of(), at)
+            if found == watch.stays.len() {
+                if !holds { continue }
+                watch.stays.push(Stay {
+                    track: track.id, zone: z, label: track.label, inside: false, reported: false,
+                    in_count: 0u32, out_count: 0u32, since_ms: time_ms, seen: true,
+                })
+            }
+            let stay: Stay = watch.stays[found]
+            stay.seen = true
+            stay.label = track.label
+            if holds {
+                stay.out_count = 0u32
+                stay.in_count = std.num.min(stay.in_count + 1u32, ENTER_AFTER)
+                if !stay.inside && stay.in_count >= ENTER_AFTER {
+                    stay.inside = true
+                    changes.push(change(stay, .Entered, time_ms))
+                }
+                let loiter: i64 = zones[z].loiter_ms
+                if stay.inside && !stay.reported && loiter > 0i64 && time_ms - stay.since_ms >= loiter {
+                    stay.reported = true
+                    changes.push(change(stay, .Loitering, time_ms))
+                }
+            } else {
+                stay.in_count = 0u32
+                stay.out_count += 1
+                if stay.out_count >= LEAVE_AFTER || !stay.inside {
+                    if stay.inside { changes.push(change(stay, .Left, time_ms)) }
+                    stay.inside = false
+                    stay.seen = false
+                }
+            }
+            watch.stays[found] = stay
+        }
+    }
+    let kept: u64 = 0u64
+    for i in 0u64..watch.stays.len() {
+        let stay: Stay = watch.stays[i]
+        if stay.seen {
+            watch.stays[kept] = stay
+            kept += 1
+        } else if stay.inside {
+            changes.push(change(stay, .Left, time_ms))
+        }
+    }
+    watch.stays.truncate(kept)
+}
+
+priv fn change(stay: Stay, event: ZoneEvent, time_ms: i64) -> ZoneChange {
+    ZoneChange { track: stay.track, zone: stay.zone, label: stay.label, event: event, time_ms: time_ms, since_ms: stay.since_ms }
+}

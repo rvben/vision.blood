@@ -1,0 +1,410 @@
+/// Motion detection on a downscaled luma picture with an adaptive background.
+///
+/// The background is compared with each picture after removing a change of brightness and contrast that
+/// the whole picture shares, so lights, clouds and exposure steps do not count. When most of the picture
+/// still differs (infrared switching, a moved camera) the background is learned again.
+namespace vision
+
+/// The widest picture the detector works on; larger pictures are averaged down by a whole factor.
+priv const MOTION_WIDTH: u64 = 320
+
+/// The side of a block in downscaled pixels.
+priv const BLOCK: u64 = 4
+
+/// The most pixels per side that are accepted.
+pub const MAX_SIDE: u64 = 8192
+
+/// Settings of a motion detector.
+@derive(Copy)
+pub struct MotionOptions {
+    /// The least difference of a pixel from the background that counts, in luma steps.
+    pub min_difference: f32
+    /// The pixels of a block of 16 that must differ for the block to count.
+    pub block_pixels: u32
+    /// The part of the blocks above which a change is one of the whole picture.
+    pub global_part: f32
+    /// Seconds in which the background takes over a change where nothing moves.
+    pub settle_s: f32
+    /// Seconds in which the background takes over what keeps differing.
+    pub absorb_s: f32
+    /// The most regions reported; further ones are merged into the last.
+    pub max_regions: u64
+    /// A pixel also has to differ so many times the noise of the sensor to count.
+    pub noise_factor: f32 = 5.0
+}
+
+/// The default settings, tuned to report a small slow object rather than to miss it.
+pub fn motion_defaults() -> MotionOptions {
+    MotionOptions {
+        min_difference: 10.0f32,
+        block_pixels: 3u32,
+        global_part: 0.6f32,
+        settle_s: 5.0f32,
+        absorb_s: 40.0f32,
+        max_regions: 8,
+    }
+}
+
+/// The settings of a level of sensitivity: "low", "normal" (the defaults) or "high". Anything else is
+/// "normal".
+pub fn motion_options(level: str) -> MotionOptions {
+    let options: MotionOptions = motion_defaults()
+    if level == "low" {
+        options.min_difference = 18.0f32
+        options.block_pixels = 8u32
+    } else if level == "high" {
+        options.min_difference = 6.0f32
+        options.block_pixels = 2u32
+        // in a noisy picture it asks for more than usual, or the noise itself would be motion
+        options.noise_factor = 7.0f32
+    }
+    options
+}
+
+/// What one picture showed. The caller keeps one and hands it to every `update`.
+pub struct MotionResult {
+    /// The part of the unmasked blocks that changed, 0 to 1.
+    pub score: f32
+    /// The value for the timeline: 0 without motion, otherwise 1 to 255.
+    pub activity: u8
+    /// The whole picture changed or this is the first one; the background was learned again.
+    pub global_change: bool
+    /// Boxes around what moves, the largest first.
+    pub regions: Vec<Rect>
+}
+
+/// An empty result.
+pub fn motion_result() -> MotionResult {
+    MotionResult { score: 0.0f32, activity: 0u8, global_change: false, regions: Vec.new() }
+}
+
+/// A motion detector for one camera.
+pub struct Motion {
+    priv options: MotionOptions
+    priv source_width: u64
+    priv source_height: u64
+    priv factor: u64
+    priv width: u64
+    priv height: u64
+    priv current: Vec<u8>
+    priv background: Vec<f32>
+    priv changed: Vec<u8>
+    priv active: Vec<u8>
+    priv stack: Vec<u64>
+    priv mask: Vec<u8>
+    priv masked: Vec<Vec<Point>>
+    priv last_us: i64
+}
+
+/// A motion detector that has seen nothing.
+pub fn Motion.new(options: MotionOptions) -> Motion {
+    Motion {
+        options: options,
+        source_width: 0,
+        source_height: 0,
+        factor: 1,
+        width: 0,
+        height: 0,
+        current: Vec.new(),
+        background: Vec.new(),
+        changed: Vec.new(),
+        active: Vec.new(),
+        stack: Vec.new(),
+        mask: Vec.new(),
+        masked: Vec.new(),
+        last_us: 0i64,
+    }
+}
+
+/// Ignores motion inside these polygons. Replaces the previous ones.
+pub fn set_mask(mut motion: Motion, polygons: Vec<Vec<Point>>) {
+    motion.masked = polygons.clone()
+    build_mask(mut motion)
+}
+
+/// Marks the blocks whose middle lies in a masked polygon.
+priv fn build_mask(mut motion: Motion) {
+    let across: u64 = motion.width / BLOCK
+    let down: u64 = motion.height / BLOCK
+    motion.mask.clear()
+    for by in 0u64..down {
+        for bx in 0u64..across {
+            let middle: Point = Point {
+                x: (bx.to_f32() + 0.5f32) / across.to_f32(),
+                y: (by.to_f32() + 0.5f32) / down.to_f32(),
+            }
+            let hidden: u8 = 0u8
+            for polygon in motion.masked {
+                if polygon_contains(polygon.view_of(), middle) { hidden = 1u8 }
+            }
+            motion.mask.push(hidden)
+        }
+    }
+}
+
+priv fn resize<T: Copy>(mut v: Vec<T>, len: u64, fill: T) {
+    v.clear()
+    v.reserve(len)
+    for _ in 0u64..len { v.push(fill.clone()) }
+}
+
+/// Averages the luma picture down by `factor` into `out`.
+priv fn shrink(luma: [u8], stride: u64, factor: u64, width: u64, height: u64, mut out: [u8]) {
+    if factor == 2u64 {
+        for y in 0u64..height {
+            let top: [u8] = luma[y * 2u64 * stride..y * 2u64 * stride + width * 2u64]
+            let low: [u8] = luma[(y * 2u64 + 1u64) * stride..(y * 2u64 + 1u64) * stride + width * 2u64]
+            for x in 0u64..width {
+                let sum: u32 = top[2u64 * x].to_u32() + top[2u64 * x + 1u64].to_u32()
+                    + low[2u64 * x].to_u32() + low[2u64 * x + 1u64].to_u32()
+                out[y * width + x] = ((sum + 2u32) / 4u32).to_u8()
+            }
+        }
+        return
+    }
+    let count: u32 = (factor * factor).to_u32()
+    for y in 0u64..height {
+        for x in 0u64..width {
+            let sum: u32 = 0u32
+            for dy in 0u64..factor {
+                let row: u64 = (y * factor + dy) * stride + x * factor
+                for dx in 0u64..factor { sum += luma[row + dx].to_u32() }
+            }
+            out[y * width + x] = ((sum + count / 2u32) / count).to_u8()
+        }
+    }
+}
+
+/// The brightness and contrast change from the background to the picture: `current = gain * b + offset`.
+@derive(Copy)
+priv struct Lighting {
+    gain: f32
+    offset: f32
+}
+
+/// Least squares over the pixels within `limit` of `previous`.
+priv fn fit(current: [u8], background: [f32], previous: Lighting, limit: f32) -> Lighting {
+    let n: f64 = 0.0f64
+    let sb: f64 = 0.0f64
+    let sc: f64 = 0.0f64
+    let sbb: f64 = 0.0f64
+    let sbc: f64 = 0.0f64
+    for i in 0u64..current.len() {
+        let b: f32 = background[i]
+        let c: f32 = current[i].to_f32()
+        let off: f32 = c - (previous.gain * b + previous.offset)
+        if off < limit && off > -limit {
+            let bd: f64 = b.to_f64()
+            let cd: f64 = c.to_f64()
+            n += 1.0f64
+            sb += bd
+            sc += cd
+            sbb += bd * bd
+            sbc += bd * cd
+        }
+    }
+    if n < 16.0f64 { return previous }
+    let spread: f64 = sbb / n - (sb / n) * (sb / n)
+    let gain: f64 = 1.0f64
+    // A flat picture says nothing about contrast.
+    if spread > 64.0f64 { gain = (sbc / n - (sb / n) * (sc / n)) / spread }
+    if gain < 0.4f64 { gain = 0.4f64 }
+    if gain > 2.5f64 { gain = 2.5f64 }
+    Lighting { gain: gain.to_f32(), offset: (sc / n - gain * sb / n).to_f32() }
+}
+
+/// A median difference from here on is no noise of a sensor but a change of the whole picture.
+priv const NOISE_LIMIT: u64 = 16
+
+/// The value the background predicts for a pixel; a pixel cannot be darker than black or brighter than
+/// white, however much the light changed.
+@inline
+priv fn predicted(light: Lighting, background: f32) -> f32 {
+    fclamp(light.gain * background + light.offset, 0.0f32, 255.0f32)
+}
+
+/// Looks at one luma picture taken at `time_us`.
+///
+/// `luma` holds `height` rows of `stride` bytes of which the first `width` are the picture. A change of
+/// size starts over.
+pub fn update(mut motion: Motion, luma: [u8], width: u64, height: u64, stride: u64, time_us: i64, mut result: MotionResult) fails { Invalid } {
+    if width < 2u64 * BLOCK || height < 2u64 * BLOCK || width > MAX_SIDE || height > MAX_SIDE {
+        fail Invalid { message: "the picture is too small or too large" }
+    }
+    if stride < width || stride > 4u64 * MAX_SIDE || luma.len() < stride * (height - 1u64) + width {
+        fail Invalid { message: "the luma plane is shorter than the picture" }
+    }
+    result.score = 0.0f32
+    result.activity = 0u8
+    result.global_change = false
+    result.regions.clear()
+
+    let first: bool = width != motion.source_width || height != motion.source_height
+    if first {
+        motion.source_width = width
+        motion.source_height = height
+        motion.factor = std.num.max((width + MOTION_WIDTH - 1u64) / MOTION_WIDTH, 1u64)
+        while motion.factor > 1u64 && (width / motion.factor < 2u64 * BLOCK || height / motion.factor < 2u64 * BLOCK) {
+            motion.factor -= 1
+        }
+        motion.width = width / motion.factor
+        motion.height = height / motion.factor
+        let pixels: u64 = motion.width * motion.height
+        resize(mut motion.current, pixels, 0u8)
+        resize(mut motion.background, pixels, 0.0f32)
+        resize(mut motion.changed, pixels, 0u8)
+        build_mask(mut motion)
+    }
+    shrink(luma, stride, motion.factor, motion.width, motion.height, mut motion.current.view_of_mut())
+
+    if first {
+        relearn(mut motion)
+        motion.last_us = time_us
+        result.global_change = true
+        return
+    }
+
+    // A clock that stands still or steps backwards counts as one picture at 5 per second.
+    let passed: i64 = time_us - motion.last_us
+    let seconds: f32 = if passed > 0i64 && passed < 10_000_000i64 { passed.to_f32() / 1_000_000.0f32 } else { 0.2f32 }
+    motion.last_us = time_us
+
+    let rough: Lighting = fit(motion.current.view_of(), motion.background.view_of(), Lighting { gain: 1.0f32, offset: 0.0f32 }, 1000.0f32)
+    let closer: Lighting = fit(motion.current.view_of(), motion.background.view_of(), rough, 48.0f32)
+    let best: Lighting = fit(motion.current.view_of(), motion.background.view_of(), closer, 20.0f32)
+
+    // The median difference is the noise of the sensor; what stands out from it counts.
+    let histogram: [u32; 64] = [0u32; 64]
+    let pixels: u64 = motion.current.len()
+    for i in 0u64..pixels {
+        let off: f32 = motion.current[i].to_f32() - predicted(best, motion.background[i])
+        let size: f32 = if off < 0.0f32 { -off } else { off }
+        let bin: u64 = if size < 63.0f32 { size.to_u64() } else { 63u64 }
+        histogram[bin] += 1u32
+    }
+    let median: u64 = 0u64
+    let seen: u64 = 0u64
+    while median < 63u64 {
+        seen += histogram[median].to_u64()
+        if seen * 2u64 >= pixels { break }
+        median += 1
+    }
+    if median >= NOISE_LIMIT {
+        relearn(mut motion)
+        result.global_change = true
+        return
+    }
+    let threshold: f32 = fmax(motion.options.min_difference, motion.options.noise_factor * (median.to_f32() + 0.5f32))
+
+    for i in 0u64..pixels {
+        let off: f32 = motion.current[i].to_f32() - predicted(best, motion.background[i])
+        motion.changed[i] = if off > threshold || off < -threshold { 1u8 } else { 0u8 }
+    }
+
+    let across: u64 = motion.width / BLOCK
+    let down: u64 = motion.height / BLOCK
+    resize(mut motion.active, across * down, 0u8)
+    let unmasked: u64 = 0u64
+    let moving: u64 = 0u64
+    for by in 0u64..down {
+        for bx in 0u64..across {
+            let block: u64 = by * across + bx
+            if motion.mask[block] != 0u8 { continue }
+            unmasked += 1
+            let count: u32 = 0u32
+            for dy in 0u64..BLOCK {
+                let row: u64 = (by * BLOCK + dy) * motion.width + bx * BLOCK
+                for dx in 0u64..BLOCK { count += motion.changed[row + dx].to_u32() }
+            }
+            if count >= motion.options.block_pixels {
+                motion.active[block] = 1u8
+                moving += 1
+            }
+        }
+    }
+    if unmasked == 0u64 {
+        relearn(mut motion)
+        return
+    }
+    let part: f32 = moving.to_f32() / unmasked.to_f32()
+    if part > motion.options.global_part {
+        relearn(mut motion)
+        result.global_change = true
+        return
+    }
+
+    // The background follows the picture, slowly where something differs from it.
+    let quick: f32 = fclamp(seconds / fmax(motion.options.settle_s, 0.1f32), 0.0f32, 1.0f32)
+    let slow: f32 = fclamp(seconds / fmax(motion.options.absorb_s, 0.1f32), 0.0f32, 1.0f32)
+    for i in 0u64..pixels {
+        let expected: f32 = predicted(best, motion.background[i])
+        let rate: f32 = if motion.changed[i] != 0u8 { slow } else { quick }
+        motion.background[i] = expected + (motion.current[i].to_f32() - expected) * rate
+    }
+
+    if moving == 0u64 { return }
+    result.score = part
+    let level: f32 = std.f32.sqrt(part) * 510.0f32
+    result.activity = if level >= 255.0f32 { 255u8 } else if level < 1.0f32 { 1u8 } else { level.to_u8() }
+    regions(mut motion, across, down, mut result.regions)
+}
+
+priv fn relearn(mut motion: Motion) {
+    for i in 0u64..motion.current.len() { motion.background[i] = motion.current[i].to_f32() }
+}
+
+@derive(Copy)
+priv struct Blob {
+    rect: Rect
+    blocks: u64
+}
+
+/// Boxes around groups of active blocks that are at most one block apart.
+priv fn regions(mut motion: Motion, across: u64, down: u64, mut out: Vec<Rect>) {
+    let blobs: Vec<Blob> = Vec.new()
+    for start in 0u64..across * down {
+        if motion.active[start] != 1u8 { continue }
+        motion.active[start] = 2u8
+        motion.stack.clear()
+        motion.stack.push(start)
+        let left: u64 = across
+        let right: u64 = 0u64
+        let top: u64 = down
+        let bottom: u64 = 0u64
+        let blocks: u64 = 0u64
+        while motion.stack.try_pop() is .Some(block) {
+            let x: u64 = block % across
+            let y: u64 = block / across
+            blocks += 1
+            left = std.num.min(left, x)
+            right = std.num.max(right, x + 1u64)
+            top = std.num.min(top, y)
+            bottom = std.num.max(bottom, y + 1u64)
+            for ny in y - std.num.min(y, 2u64)..std.num.min(y + 3u64, down) {
+                for nx in x - std.num.min(x, 2u64)..std.num.min(x + 3u64, across) {
+                    let next: u64 = ny * across + nx
+                    if motion.active[next] == 1u8 {
+                        motion.active[next] = 2u8
+                        motion.stack.push(next)
+                    }
+                }
+            }
+        }
+        let rect: Rect = Rect {
+            x: left.to_f32() / across.to_f32(),
+            y: top.to_f32() / down.to_f32(),
+            w: (right - left).to_f32() / across.to_f32(),
+            h: (bottom - top).to_f32() / down.to_f32(),
+        }
+        blobs.push(Blob { rect: rect, blocks: blocks })
+    }
+    blobs.sort_by({ (a: Blob, b: Blob) -> std.Ordering => b.blocks.cmp(a.blocks) })
+    let limit: u64 = std.num.max(motion.options.max_regions, 1u64)
+    for blob in blobs {
+        if out.len() < limit {
+            out.push(blob.rect)
+        } else {
+            out[limit - 1u64] = out[limit - 1u64].union(blob.rect)
+        }
+    }
+}

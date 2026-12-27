@@ -1,0 +1,151 @@
+/// Object detector output to labelled boxes. The output is untrusted: its length is checked and values
+/// that are not numbers are dropped.
+namespace vision
+
+/// One object in one picture.
+@derive(Copy)
+pub struct Detection {
+    pub label: Label
+    /// 0 to 1.
+    pub score: f32
+    pub rect: Rect
+}
+
+/// Which candidates become detections.
+@derive(Copy)
+pub struct DecodeOptions {
+    /// The least score.
+    pub threshold: f32
+    /// Of two boxes of one kind that overlap by more than this, the weaker is dropped.
+    pub overlap: f32
+    /// The most detections returned.
+    pub max: u64
+}
+
+/// The most detections one call returns.
+pub const MAX_BOXES: u64 = 256
+
+/// The most candidates that enter non-maximum suppression.
+priv const MAX_CANDIDATES: u64 = 512
+
+/// A threshold that keeps the weak detections the tracker can use for objects it already follows.
+pub fn decode_defaults() -> DecodeOptions {
+    DecodeOptions { threshold: 0.15f32, overlap: 0.5f32, max: 64 }
+}
+
+/// Our label for a class of the COCO set; `.None` for the classes that are not reported.
+pub fn coco_label(class: u64) -> Option<Label> {
+    match class {
+        0 => .Some(Label.Person)
+        1 => .Some(Label.Bicycle)
+        2 => .Some(Label.Car)
+        3 => .Some(Label.Motorcycle)
+        5 => .Some(Label.Bus)
+        7 => .Some(Label.Truck)
+        14 => .Some(Label.Bird)
+        15 => .Some(Label.Cat)
+        16 => .Some(Label.Dog)
+        _ => .None
+    }
+}
+
+priv const CLASSES: u64 = 80
+
+/// Reads the output of RTMDet-tiny: `[1, 84, n]` with the rows centre x, centre y, width and height in
+/// input pixels and then one score per COCO class. Replaces what `out` holds, strongest first.
+pub fn decode_rtmdet(output: [f32], placement: Placement, options: DecodeOptions, mut out: Vec<Detection>) fails { Invalid } {
+    out.clear()
+    let rows: u64 = 4u64 + CLASSES
+    if output.len() == 0u64 || output.len() % rows != 0u64 || output.len() / rows > 100_000u64 {
+        fail Invalid { message: "the detector output does not hold 84 values per candidate" }
+    }
+    let n: u64 = output.len() / rows
+    let threshold: f32 = fmax(options.threshold, 0.001f32)
+    let found: Vec<Detection> = Vec.new()
+    let worth: Vec<bool> = Vec.new()
+    mark_worth(output, n, threshold, mut worth)
+    for i in 0u64..n {
+        if !worth[i] { continue }
+        let best: f32 = 0.0f32
+        let class: u64 = CLASSES
+        for c in 0u64..CLASSES {
+            let score: f32 = output[(4u64 + c) * n + i]
+            if score > best && score <= 1.0f32 {
+                best = score
+                class = c
+            }
+        }
+        if best < threshold { continue }
+        let .Some(label) = coco_label(class) else { continue }
+        let cx: f32 = output[i]
+        let cy: f32 = output[n + i]
+        let w: f32 = output[2u64 * n + i]
+        let h: f32 = output[3u64 * n + i]
+        if !(std.f32.is_finite(cx) && std.f32.is_finite(cy) && w > 0.0f32 && h > 0.0f32 && w < 1.0e6f32 && h < 1.0e6f32) {
+            continue
+        }
+        let rect: Rect = placement.rect(cx - w * 0.5f32, cy - h * 0.5f32, cx + w * 0.5f32, cy + h * 0.5f32)
+        if !(rect.w > 0.0f32 && rect.h > 0.0f32) { continue }
+        found.push(Detection { label: label, score: best, rect: rect })
+        if found.len() >= 4u64 * MAX_CANDIDATES {
+            strongest(mut found, MAX_CANDIDATES)
+        }
+    }
+    strongest(mut found, MAX_CANDIDATES)
+    suppress(found.view_of(), options.overlap, std.num.min(options.max, MAX_BOXES), mut out)
+}
+
+/// Marks the candidates of which a reported class reaches the threshold; no other can become a detection.
+///
+/// The scores of one class lie next to each other and those of one candidate far apart. This reads nine
+/// rows in the order of memory, so that all eighty classes are compared for a few candidates only.
+priv fn mark_worth(output: [f32], n: u64, threshold: f32, mut worth: Vec<bool>) {
+    worth.clear()
+    worth.reserve(n)
+    for _ in 0u64..n { worth.push(false) }
+    for c in 0u64..CLASSES {
+        if coco_label(c) is .None { continue }
+        let row: [f32] = output[(4u64 + c) * n..(5u64 + c) * n]
+        for i in 0u64..n {
+            let score: f32 = row[i]
+            if score >= threshold && score <= 1.0f32 { worth[i] = true }
+        }
+    }
+}
+
+/// Orders by score and keeps the first `keep`.
+priv fn strongest(mut found: Vec<Detection>, keep: u64) {
+    found.sort_by({ (a: Detection, b: Detection) -> std.Ordering => by_score(a.score, b.score) })
+    if found.len() > keep { found.truncate(keep) }
+}
+
+/// Larger first.
+priv fn by_score(a: f32, b: f32) -> std.Ordering {
+    if a > b { std.Ordering.Less } else if a < b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+/// Appends to `out` the detections of `sorted` that no stronger one covers.
+priv fn suppress(sorted: [Detection], overlap: f32, max: u64, mut out: Vec<Detection>) {
+    for candidate in sorted {
+        if out.len() >= max { return }
+        let covered: bool = for kept in out {
+            let shared: f32 = kept.rect.iou(candidate.rect)
+            // A car that is also reported as a truck is one object; that needs a closer overlap.
+            if (kept.label == candidate.label && shared > overlap)
+                || (kept.label.alike(candidate.label) && shared > fmax(overlap, 0.7f32)) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !covered { out.push(candidate) }
+    }
+}
+
+/// Merges the detections of several passes over one picture, such as the whole picture and crops of it.
+pub fn merge_detections(found: [Detection], options: DecodeOptions, mut out: Vec<Detection>) {
+    let sorted: Vec<Detection> = found.to_vec()
+    strongest(mut sorted, MAX_CANDIDATES)
+    out.clear()
+    suppress(sorted.view_of(), options.overlap, std.num.min(options.max, MAX_BOXES), mut out)
+}

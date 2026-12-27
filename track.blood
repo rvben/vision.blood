@@ -1,0 +1,235 @@
+/// A tracker in the manner of ByteTrack: each track predicts where it will be, strong detections are
+/// matched first and weak ones only continue existing tracks.
+namespace vision
+
+/// Settings of a tracker.
+@derive(Copy)
+pub struct TrackerOptions {
+    /// The score from which a detection is matched first.
+    pub high: f32
+    /// The score from which a detection that matched nothing starts a track.
+    pub start: f32
+    /// Pictures with the object before its track is confirmed.
+    pub confirm: u32
+    /// How long a confirmed track outlives its last detection.
+    pub lost_ms: i64
+    /// The same for an object that stands still, which is often only hidden for a while.
+    pub lost_still_ms: i64
+    /// How long without moving before an object is stationary.
+    pub still_ms: i64
+    /// The move, as a part of the box's longer side, that counts as moving.
+    pub move_part: f32
+}
+
+/// Settings for about five pictures a second.
+pub fn tracker_defaults() -> TrackerOptions {
+    TrackerOptions {
+        high: 0.5f32,
+        start: 0.45f32,
+        confirm: 3u32,
+        lost_ms: 3000i64,
+        lost_still_ms: 60_000i64,
+        still_ms: 10_000i64,
+        move_part: 0.3f32,
+    }
+}
+
+/// One object followed over time.
+@derive(Copy)
+pub struct Track {
+    /// Unique for as long as the tracker lives, from 1.
+    pub id: u64
+    pub label: Label
+    /// The score of the last detection.
+    pub score: f32
+    /// Where it was last seen, or where it is expected while it is missed.
+    pub rect: Rect
+    pub confirmed: bool
+    /// Pictures since the last detection; 0 when this picture showed it.
+    pub missed: u32
+    pub first_ms: i64
+    /// The time of the last detection.
+    pub seen_ms: i64
+    /// The time of the last movement.
+    pub moved_ms: i64
+    /// Has not moved for `still_ms`.
+    pub stationary: bool
+    /// Has moved at some time since it appeared.
+    pub has_moved: bool
+    priv hits: u32
+    priv seen: Rect
+    priv anchor: Rect
+    priv vx: f32
+    priv vy: f32
+    priv votes: [f32; 11]
+}
+
+/// The tracks of one camera.
+pub struct Tracker {
+    priv options: TrackerOptions
+    priv next: u64
+    priv time_ms: i64
+    priv live: Vec<Track>
+    priv pairs: Vec<Pair>
+    priv taken: Vec<u8>
+}
+
+/// A tracker without tracks.
+pub fn Tracker.new(options: TrackerOptions) -> Tracker {
+    Tracker { options: options, next: 1u64, time_ms: 0i64, live: Vec.new(), pairs: Vec.new(), taken: Vec.new() }
+}
+
+/// The tracks, confirmed or not, including those missed in the last picture.
+pub fn Tracker.tracks(tracker: Tracker) -> [Track] {
+    tracker.live.view_of()
+}
+
+@derive(Copy)
+priv struct Pair {
+    affinity: f32
+    track: u64
+    found: u64
+}
+
+/// The most tracks one tracker holds.
+priv const MAX_TRACKS: u64 = 256
+
+priv fn longer(r: Rect) -> f32 { fmax(r.w, r.h) }
+
+/// How well a detection fits a predicted box. Above 1 means the boxes overlap; between 0 and 1 they do
+/// not, but the detection is near enough for the time that passed.
+priv fn affinity(expected: Rect, found: Rect, seconds: f32, near: bool) -> f32 {
+    let shared: f32 = expected.iou(found)
+    if shared > 0.1f32 { return 1.0f32 + shared }
+    if !near { return 0.0f32 }
+    let a: Point = expected.center()
+    let b: Point = found.center()
+    let distance: f32 = std.f32.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y))
+    // At a low picture rate a small fast object moves further than its size between pictures.
+    let reach: f32 = fmax(longer(expected), longer(found)) * (1.0f32 + fclamp(seconds, 0.0f32, 1.0f32) * 2.0f32)
+    let ratio: f32 = expected.area() / fmax(found.area(), 1.0e-9f32)
+    if ratio > 2.5f32 || ratio < 0.4f32 || !(distance < reach) { return 0.0f32 }
+    fmax(1.0f32 - distance / reach, shared)
+}
+
+/// Takes the detections of the picture captured at `time_ms`. Times must not go back; an earlier time
+/// counts as the previous one.
+pub fn track(mut tracker: Tracker, time_ms: i64, found: [Detection]) {
+    let now: i64 = std.num.max(time_ms, tracker.time_ms)
+    let passed: i64 = if tracker.live.is_empty() { 0i64 } else { now - tracker.time_ms }
+    tracker.time_ms = now
+    let seconds: f32 = fclamp(passed.to_f32() / 1000.0f32, 0.0f32, 10.0f32)
+    for t in mut tracker.live {
+        t.missed = std.num.min(t.missed, 1_000_000u32) + 1u32
+        let since: f32 = fclamp((now - t.seen_ms).to_f32() / 1000.0f32, 0.0f32, 1.0f32)
+        t.rect = Rect { x: t.seen.x + t.vx * since, y: t.seen.y + t.vy * since, w: t.seen.w, h: t.seen.h }
+    }
+    tracker.taken.clear()
+    for _ in found { tracker.taken.push(0u8) }
+
+    // Strong detections first, against every track; then the weak ones, only where they overlap.
+    for round in 0u32..2u32 {
+        tracker.pairs.clear()
+        for i in 0u64..tracker.live.len() {
+            let t: Track = tracker.live[i]
+            if t.missed == 0u32 { continue }
+            for j in 0u64..found.len() {
+                let d: Detection = found[j]
+                if (d.score >= tracker.options.high) != (round == 0u32) { continue }
+                if !t.label.alike(d.label) { continue }
+                let fits: f32 = affinity(t.rect, d.rect, seconds, round == 0u32)
+                if fits > 0.0f32 {
+                    // A confirmed track has the first claim.
+                    let claim: f32 = if t.confirmed { fits + 0.05f32 } else { fits }
+                    tracker.pairs.push(Pair { affinity: claim, track: i, found: j })
+                }
+            }
+        }
+        tracker.pairs.sort_by({ (a: Pair, b: Pair) -> std.Ordering => by_score(a.affinity, b.affinity) })
+        for k in 0u64..tracker.pairs.len() {
+            let pair: Pair = tracker.pairs[k]
+            if tracker.live[pair.track].missed == 0u32 || tracker.taken[pair.found] != 0u8 { continue }
+            tracker.taken[pair.found] = 1u8
+            let t: Track = tracker.live[pair.track]
+            hit(mut t, tracker.options, now, found[pair.found])
+            tracker.live[pair.track] = t
+        }
+    }
+
+    // Drop what was not seen for too long.
+    let kept: u64 = 0u64
+    for i in 0u64..tracker.live.len() {
+        let t: Track = tracker.live[i]
+        let limit: i64 = if !t.confirmed {
+            600i64
+        } else if t.stationary {
+            tracker.options.lost_still_ms
+        } else {
+            tracker.options.lost_ms
+        }
+        // One missed picture never ends a track, however far apart the pictures are.
+        if t.missed > 1u32 && now - t.seen_ms > limit { continue }
+        tracker.live[kept] = t
+        kept += 1
+    }
+    tracker.live.truncate(kept)
+
+    for j in 0u64..found.len() {
+        let d: Detection = found[j]
+        if tracker.taken[j] != 0u8 || !(d.score >= tracker.options.start) || tracker.live.len() >= MAX_TRACKS { continue }
+        let votes: [f32; 11] = [0.0f32; 11]
+        votes[d.label.index()] = d.score
+        tracker.live.push(Track {
+            id: tracker.next, label: d.label, score: d.score, rect: d.rect,
+            confirmed: tracker.options.confirm <= 1u32, missed: 0u32,
+            first_ms: now, seen_ms: now, moved_ms: now, stationary: false, has_moved: false,
+            hits: 1u32, seen: d.rect, anchor: d.rect, vx: 0.0f32, vy: 0.0f32, votes: votes,
+        })
+        tracker.next += 1
+    }
+}
+
+priv fn hit(mut t: Track, options: TrackerOptions, now: i64, d: Detection) {
+    let since: f32 = (now - t.seen_ms).to_f32() / 1000.0f32
+    if since > 0.01f32 {
+        let a: Point = t.seen.center()
+        let b: Point = d.rect.center()
+        // The velocity of a new track is its first step; later steps are smoothed.
+        let weight: f32 = if t.hits <= 1u32 { 1.0f32 } else { 0.4f32 }
+        t.vx = t.vx + ((b.x - a.x) / since - t.vx) * weight
+        t.vy = t.vy + ((b.y - a.y) / since - t.vy) * weight
+    }
+    // A detector's box trembles; standing still is judged against where the object came to rest.
+    let size: f32 = longer(t.anchor)
+    let from: Point = t.anchor.center()
+    let to: Point = d.rect.center()
+    let shift: f32 = std.f32.sqrt((to.x - from.x) * (to.x - from.x) + (to.y - from.y) * (to.y - from.y))
+    let grown: f32 = longer(d.rect) / fmax(size, 1.0e-6f32)
+    if shift > size * options.move_part || grown > 1.0f32 + options.move_part * 1.5f32 || grown < 1.0f32 / (1.0f32 + options.move_part * 1.5f32) {
+        t.anchor = d.rect
+        t.moved_ms = now
+        t.has_moved = true
+    }
+    t.stationary = now - t.moved_ms >= options.still_ms
+    if t.stationary {
+        t.vx = 0.0f32
+        t.vy = 0.0f32
+    }
+    t.seen = d.rect
+    t.rect = d.rect
+    t.seen_ms = now
+    t.score = d.score
+    t.missed = 0u32
+    t.hits = std.num.min(t.hits, 1_000_000u32) + 1u32
+    if t.hits >= options.confirm { t.confirmed = true }
+    t.votes[d.label.index()] += d.score
+    let best: f32 = t.votes[t.label.index()]
+    for i in 0u64..LABELS {
+        if t.votes[i] > best {
+            if Label.from_index(i) is .Some(label) {
+                best = t.votes[i]
+                t.label = label
+            }
+        }
+    }
+}

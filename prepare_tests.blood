@@ -1,0 +1,237 @@
+/// Tests of colour conversion, letterboxing, crops and warps.
+namespace vision
+
+priv fn near(a: f32, b: f32, within: f32) -> bool { a - b <= within && b - a <= within }
+
+priv struct Planes {
+    y: Vec<u8>
+    u: Vec<u8>
+    v: Vec<u8>
+}
+
+priv fn plane(len: u64, value: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for _ in 0u64..len { out.push(value) }
+    out
+}
+
+priv fn flat(width: u64, height: u64, y: u8, u: u8, v: u8) -> Planes {
+    let chroma: u64 = (width + 1u64) / 2u64 * ((height + 1u64) / 2u64)
+    Planes { y: plane(width * height, y), u: plane(chroma, u), v: plane(chroma, v) }
+}
+
+priv fn small_spec() -> Spec {
+    let spec: Spec = rtmdet_spec()
+    spec.width = 8
+    spec.height = 8
+    spec.scale = [1.0f32; 3]
+    spec
+}
+
+priv fn into(planes: Planes, layout: Layout, part: Rect, spec: Spec, mut out: Vec<f32>) -> Placement fails { Invalid } {
+    let preparer: Preparer = Preparer.new()
+    prepare(mut preparer, planes.y.view_of(), planes.u.view_of(), planes.v.view_of(), layout, part, spec, mut out)?
+}
+
+/// The red, green and blue a flat picture of these values converts to.
+priv fn converted(y: u8, u: u8, v: u8, matrix: Matrix, full_range: bool) -> [f32; 3] fails { Invalid } {
+    let layout: Layout = packed_layout(8u64, 8u64)
+    layout.matrix = matrix
+    layout.full_range = full_range
+    let out: Vec<f32> = Vec.new()
+    let _ = into(flat(8u64, 8u64, y, u, v), layout, FULL, small_spec(), mut out)?
+    [out[27], out[64 + 27], out[128 + 27]]
+}
+
+test "colours convert by matrix and range" {
+    let black: [f32; 3] = converted(16u8, 128u8, 128u8, Matrix.Bt601, false)?
+    let white: [f32; 3] = converted(235u8, 128u8, 128u8, Matrix.Bt709, false)?
+    for c in 0u64..3u64 { assert near(black[c], 0.0f32, 0.6f32) && near(white[c], 255.0f32, 0.6f32) }
+    let grey: [f32; 3] = converted(100u8, 128u8, 128u8, Matrix.Bt601, true)?
+    for c in 0u64..3u64 { assert near(grey[c], 100.0f32, 0.01f32) }
+    // Pure red in the four encodings.
+    let a: [f32; 3] = converted(81u8, 90u8, 240u8, Matrix.Bt601, false)?
+    let b: [f32; 3] = converted(63u8, 102u8, 240u8, Matrix.Bt709, false)?
+    let c: [f32; 3] = converted(76u8, 85u8, 255u8, Matrix.Bt601, true)?
+    let d: [f32; 3] = converted(54u8, 99u8, 255u8, Matrix.Bt709, true)?
+    for red in [a, b, c, d] {
+        assert near(red[0], 255.0f32, 3.0f32) && near(red[1], 0.0f32, 3.0f32) && near(red[2], 0.0f32, 3.0f32)
+    }
+}
+
+test "channel order, mean, scale and padding" {
+    let out: Vec<f32> = Vec.new()
+    let spec: Spec = small_spec()
+    spec.bgr = true
+    spec.mean = [1.0f32, 2.0f32, 3.0f32]
+    spec.scale = [2.0f32, 3.0f32, 4.0f32]
+    spec.pad = 10.0f32
+    let layout: Layout = packed_layout(16u64, 8u64)
+    layout.full_range = true
+    let _ = into(flat(16u64, 8u64, 76u8, 85u8, 255u8), layout, FULL, spec, mut out)?
+    // Rows 0 and 1 are padding: the picture is 8 by 4 in the middle.
+    assert out[0] == 18.0f32 && out[64] == 24.0f32 && out[128] == 28.0f32
+    let at: u64 = 3u64 * 8u64
+    assert near(out[at], (0.0f32 - 1.0f32) * 2.0f32, 6.0f32)
+    assert near(out[128u64 + at], (254.0f32 - 3.0f32) * 4.0f32, 12.0f32)
+}
+
+test "a letterboxed box maps back to the picture" {
+    let out: Vec<f32> = Vec.new()
+    let placement: Placement = into(flat(640u64, 360u64, 90u8, 128u8, 128u8), packed_layout(640u64, 360u64), FULL, rtmdet_spec(), mut out)?
+    assert out.len() == 3u64 * 640u64 * 640u64
+    assert placement.scale_x == 1.0f32 && placement.offset_x == 0.0f32 && placement.offset_y == 140.0f32
+    // Above and below the picture is the padding.
+    assert near(out[640u64 * 139u64], 0.5f32, 0.001f32) && near(out[640u64 * 500u64], 0.5f32, 0.001f32)
+    assert near(out[640u64 * 140u64], 86.16f32 / 255.0f32, 0.001f32)
+    let box: Rect = placement.rect(64.0f32, 176.0f32, 128.0f32, 248.0f32)
+    assert near(box.x, 0.1f32, 1.0e-5f32) && near(box.y, 0.1f32, 1.0e-5f32)
+    assert near(box.w, 0.1f32, 1.0e-5f32) && near(box.h, 0.2f32, 1.0e-5f32)
+    // A box reaching into the padding is cut to the picture.
+    let cut: Rect = placement.rect(-50.0f32, 0.0f32, 700.0f32, 640.0f32)
+    assert cut.x == 0.0f32 && cut.y == 0.0f32 && cut.w == 1.0f32 && cut.h == 1.0f32
+}
+
+test "a part of the picture is enlarged and its boxes map back" {
+    let planes: Planes = flat(640u64, 360u64, 16u8, 128u8, 128u8)
+    // A bright square at 320..330 by 180..190.
+    for y in 180u64..190u64 {
+        for x in 320u64..330u64 { planes.y[y * 640u64 + x] = 235u8 }
+    }
+    let out: Vec<f32> = Vec.new()
+    let part: Rect = Rect { x: 0.45f32, y: 0.45f32, w: 0.1f32, h: 64.0f32 / 360.0f32 }
+    let placement: Placement = into(planes, packed_layout(640u64, 360u64), part, rtmdet_spec(), mut out)?
+    assert near(placement.scale_x, 10.0f32, 1.0e-4f32) && near(placement.scale_y, 10.0f32, 1.0e-4f32)
+    // Picture pixel (325, 185) is at model pixel ((325 - 288) * 10, (185 - 162) * 10).
+    assert near(out[230u64 * 640u64 + 370u64], 1.0f32, 0.01f32)
+    assert near(out[100u64 * 640u64 + 100u64], 0.0f32, 0.01f32)
+    let middle: Point = placement.point(370.0f32, 230.0f32)
+    assert near(middle.x, 325.0f32 / 640.0f32, 1.0e-5f32) && near(middle.y, 185.0f32 / 360.0f32, 1.0e-5f32)
+}
+
+test "a buffer is reused, and strides, odd sizes and short planes" {
+    let out: Vec<f32> = Vec.new()
+    let layout: Layout = packed_layout(7u64, 5u64)
+    layout.y_stride = 12
+    layout.c_stride = 6
+    let planes: Planes = Planes { y: plane(12u64 * 4u64 + 7u64, 50u8), u: plane(6u64 * 2u64 + 4u64, 128u8), v: plane(6u64 * 2u64 + 4u64, 128u8) }
+    let _ = into(planes, layout, FULL, small_spec(), mut out)?
+    let _ = into(planes, layout, FULL, small_spec(), mut out)?
+    assert out.len() == 192u64
+    for bad in 0u64..6u64 {
+        let wrong: Layout = layout
+        let part: Rect = FULL
+        let spec: Spec = small_spec()
+        match bad {
+            0 => { wrong.height = 6 }
+            1 => { wrong.y_stride = 6 }
+            2 => { wrong.c_stride = 7 }
+            3 => { wrong.width = 100_000 }
+            4 => { part = Rect { x: 0.5f32, y: 0.5f32, w: 0.0f32, h: 0.0f32 } }
+            _ => { spec.width = 0 }
+        }
+        let refused: bool = try {
+            let _ = into(planes, wrong, part, spec, mut out)?
+            false
+        } catch {
+            Invalid { message } => !message.is_empty()
+        }
+        assert refused
+    }
+}
+
+test "unscaled camera pictures keep every colour sample including the odd row and column" {
+    let planes = Planes { y: plane(55, 0), u: plane(16, 0), v: plane(16, 0) }
+    for i in 0u64..planes.y.len() { planes.y[i] = ((i * 13 + 19) % 256).to_u8() }
+    for i in 0u64..planes.u.len() {
+        planes.u[i] = ((i * 41 + 53) % 256).to_u8()
+        planes.v[i] = ((i * 23 + 91) % 256).to_u8()
+    }
+    let layout = packed_layout(7, 5)
+    layout.y_stride = 12
+    layout.c_stride = 6
+    let spec = small_spec()
+    spec.width = 9
+    spec.height = 9
+    spec.enlarge = false
+    spec.mean = [23.0f32, 54.0f32, 112.0f32]
+    spec.scale = [0.01f32, 0.02f32, 0.03f32]
+    let prepared: Vec<f32> = []
+    let expected: Vec<f32> = []
+    let centred = Affine { a: 1.0, b: 0.0, c: -1.0, d: 0.0, e: 1.0, f: -2.0 }
+    for matrix in [Matrix.Bt601, Matrix.Bt709] {
+        layout.matrix = matrix
+        for full in [false, true] {
+            layout.full_range = full
+            for bgr in [false, true] {
+                spec.bgr = bgr
+                let place = into(planes, layout, FULL, spec, mut prepared)?
+                assert place.offset_x == 1.0f32 && place.offset_y == 2.0f32
+                warp(planes.y, planes.u, planes.v, layout, centred, spec, mut expected)?
+                assert prepared.len() == 243 && expected.len() == prepared.len()
+                for i in 0u64..prepared.len() { assert near(prepared[i], expected[i], 0.00001f32) }
+            }
+        }
+    }
+}
+
+test "a warp by the identity copies, and outside the picture is padding" {
+    let planes: Planes = flat(8u64, 8u64, 100u8, 128u8, 128u8)
+    planes.y[2u64 * 8u64 + 3u64] = 200u8
+    let layout: Layout = packed_layout(8u64, 8u64)
+    layout.full_range = true
+    let spec: Spec = small_spec()
+    spec.pad = 7.0f32
+    let out: Vec<f32> = Vec.new()
+    let same: Affine = Affine { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 0.0f32, e: 1.0f32, f: 0.0f32 }
+    warp(planes.y.view_of(), planes.u.view_of(), planes.v.view_of(), layout, same, spec, mut out)?
+    assert out[19] == 200.0f32 && out[20] == 100.0f32
+    let shifted: Affine = Affine { a: 1.0f32, b: 0.0f32, c: 4.0f32, d: 0.0f32, e: 1.0f32, f: 0.0f32 }
+    warp(planes.y.view_of(), planes.u.view_of(), planes.v.view_of(), layout, shifted, spec, mut out)?
+    assert out[0] == 100.0f32 && out[4] == 7.0f32
+    let wild: Affine = Affine { a: std.f32.sqrt(-1.0f32), b: 1.0e30f32, c: -1.0e30f32, d: 0.0f32, e: 0.0f32, f: 0.0f32 }
+    warp(planes.y.view_of(), planes.u.view_of(), planes.v.view_of(), layout, wild, spec, mut out)?
+    assert out[0] == 7.0f32
+}
+
+test "crops are square in pixels and stay inside the picture" {
+    let small: Rect = square_crop(Rect { x: 0.5f32, y: 0.5f32, w: 0.02f32, h: 0.05f32 }, 640u64, 360u64, 2.0f32, 160u64)
+    assert near(small.w * 640.0f32, 160.0f32, 0.01f32) && near(small.h * 360.0f32, 160.0f32, 0.01f32)
+    let corner: Rect = square_crop(Rect { x: 0.98f32, y: 0.98f32, w: 0.02f32, h: 0.02f32 }, 640u64, 360u64, 2.0f32, 160u64)
+    assert near(corner.x + corner.w, 1.0f32, 1.0e-5f32) && near(corner.y + corner.h, 1.0f32, 1.0e-5f32)
+    let large: Rect = square_crop(Rect { x: 0.0f32, y: 0.0f32, w: 0.9f32, h: 0.9f32 }, 640u64, 360u64, 2.0f32, 160u64)
+    assert large.x == 0.0f32 && large.y == 0.0f32 && large.w == 1.0f32 && large.h == 1.0f32
+}
+
+test "sharpness is higher for an edge than for a flat or blurred part" {
+    let layout: Layout = packed_layout(64u64, 64u64)
+    let flat_part: Planes = flat(64u64, 64u64, 90u8, 128u8, 128u8)
+    assert sharpness(flat_part.y.view_of(), layout, FULL) == 0.0f32
+    let sharp: Planes = flat(64u64, 64u64, 90u8, 128u8, 128u8)
+    let soft: Planes = flat(64u64, 64u64, 90u8, 128u8, 128u8)
+    for y in 0u64..64u64 {
+        for x in 0u64..64u64 {
+            sharp.y[y * 64u64 + x] = if x / 4u64 % 2u64 == 0u64 { 40u8 } else { 200u8 }
+            let phase: u64 = x % 8u64
+            soft.y[y * 64u64 + x] = (40u64 + 40u64 * (if phase < 4u64 { phase } else { 8u64 - phase })).to_u8()
+        }
+    }
+    assert sharpness(sharp.y.view_of(), layout, FULL) > sharpness(soft.y.view_of(), layout, FULL) * 2.0f32
+    assert sharpness(sharp.y.view_of(), layout, Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }) == 0.0f32
+}
+
+test "nothing of the previous picture is left around the next one" {
+    let wide = flat(16u64, 8u64, 235u8, 128u8, 128u8)
+    let tall = flat(8u64, 16u64, 81u8, 90u8, 240u8)
+    for fit in [Fit.Center, Fit.TopLeft] {
+        let spec: Spec = small_spec()
+        spec.fit = fit
+        let used: Vec<f32> = Vec.new()
+        let fresh: Vec<f32> = Vec.new()
+        let _ = into(wide, packed_layout(16u64, 8u64), FULL, spec, mut used)?
+        let _ = into(tall, packed_layout(8u64, 16u64), FULL, spec, mut used)?
+        let _ = into(tall, packed_layout(8u64, 16u64), FULL, spec, mut fresh)?
+        assert used.len() == 192u64 && fresh.len() == 192u64
+        for i in 0u64..192u64 { assert used[i] == fresh[i] }
+    }
+}

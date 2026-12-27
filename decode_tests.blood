@@ -1,0 +1,266 @@
+/// Tests of reading model output: known boxes, hostile values and wrong lengths, faces and embeddings.
+namespace vision
+
+priv fn near_to(a: f32, b: f32, within: f32) -> bool { a - b <= within && b - a <= within }
+
+priv fn zeros(len: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for _ in 0u64..len { out.push(0.0f32) }
+    out
+}
+
+/// A 640 by 640 input that is the whole of a 640 by 640 picture.
+priv fn plain() -> Placement {
+    Placement {
+        left: 0.0f32, top: 0.0f32, width: 640.0f32, height: 640.0f32, scale_x: 1.0f32, scale_y: 1.0f32,
+        offset_x: 0.0f32, offset_y: 0.0f32, picture_width: 640.0f32, picture_height: 640.0f32,
+    }
+}
+
+priv fn candidate(mut output: Vec<f32>, n: u64, i: u64, class: u64, score: f32, cx: f32, cy: f32, w: f32, h: f32) {
+    output[i] = cx
+    output[n + i] = cy
+    output[2u64 * n + i] = w
+    output[3u64 * n + i] = h
+    output[(4u64 + class) * n + i] = score
+}
+
+test "RTMDet candidates become labelled, suppressed and ordered boxes" {
+    let n: u64 = 6
+    let output: Vec<f32> = zeros(84u64 * n)
+    candidate(mut output, n, 0u64, 0u64, 0.6f32, 100.0f32, 100.0f32, 40.0f32, 80.0f32)
+    // The same person, weaker.
+    candidate(mut output, n, 1u64, 0u64, 0.5f32, 102.0f32, 101.0f32, 40.0f32, 80.0f32)
+    candidate(mut output, n, 2u64, 2u64, 0.9f32, 400.0f32, 300.0f32, 100.0f32, 60.0f32)
+    // The same car called a truck.
+    candidate(mut output, n, 3u64, 7u64, 0.4f32, 401.0f32, 300.0f32, 100.0f32, 60.0f32)
+    // A chair, and a person below the threshold.
+    candidate(mut output, n, 4u64, 56u64, 0.9f32, 300.0f32, 100.0f32, 40.0f32, 40.0f32)
+    candidate(mut output, n, 5u64, 0u64, 0.1f32, 500.0f32, 100.0f32, 40.0f32, 40.0f32)
+    let found: Vec<Detection> = Vec.new()
+    decode_rtmdet(output.view_of(), plain(), decode_defaults(), mut found)?
+    assert found.len() == 2u64
+    assert found[0].label is .Car && found[0].score == 0.9f32
+    assert found[1].label is .Person && found[1].score == 0.6f32
+    assert near_to(found[1].rect.x, 80.0f32 / 640.0f32, 1.0e-6f32) && near_to(found[1].rect.h, 80.0f32 / 640.0f32, 1.0e-6f32)
+
+    let one: DecodeOptions = decode_defaults()
+    one.max = 1
+    decode_rtmdet(output.view_of(), plain(), one, mut found)?
+    assert found.len() == 1u64 && found[0].label is .Car
+}
+
+test "a candidate is what its strongest class says, reported or not" {
+    let n: u64 = 3
+    let output: Vec<f32> = zeros(84u64 * n)
+    // More a chair than a person, more a person than a chair, and a person with a score that cannot be.
+    candidate(mut output, n, 0u64, 0u64, 0.6f32, 100.0f32, 100.0f32, 40.0f32, 80.0f32)
+    candidate(mut output, n, 0u64, 56u64, 0.9f32, 100.0f32, 100.0f32, 40.0f32, 80.0f32)
+    candidate(mut output, n, 1u64, 0u64, 0.7f32, 300.0f32, 100.0f32, 40.0f32, 80.0f32)
+    candidate(mut output, n, 1u64, 56u64, 0.5f32, 300.0f32, 100.0f32, 40.0f32, 80.0f32)
+    candidate(mut output, n, 2u64, 0u64, 1.5f32, 500.0f32, 100.0f32, 40.0f32, 80.0f32)
+    let found: Vec<Detection> = Vec.new()
+    decode_rtmdet(output.view_of(), plain(), decode_defaults(), mut found)?
+    assert found.len() == 1u64 && found[0].label is .Person && found[0].score == 0.7f32
+}
+
+priv fn rtmdet_refuses(len: u64) -> bool {
+    let output: Vec<f32> = zeros(len)
+    let found: Vec<Detection> = Vec.new()
+    try {
+        decode_rtmdet(output.view_of(), plain(), decode_defaults(), mut found)?
+        false
+    } catch {
+        Invalid { message } => !message.is_empty()
+    }
+}
+
+test "RTMDet output of a wrong length is refused" {
+    assert rtmdet_refuses(0u64)
+    assert rtmdet_refuses(83u64)
+    assert rtmdet_refuses(85u64)
+    assert !rtmdet_refuses(84u64)
+}
+
+priv fn hostile(k: u64) -> f32 {
+    let zero: f32 = 0.0f32
+    match k % 10u64 {
+        0 => std.f32.sqrt(-1.0f32)
+        1 => 1.0f32 / zero
+        2 => -1.0f32 / zero
+        3 => -5.0f32
+        4 => 1.0e38f32
+        5 => -1.0e38f32
+        6 => 0.0f32
+        7 => 0.7f32
+        8 => 1.0f32
+        _ => 320.0f32
+    }
+}
+
+priv fn inside_picture(r: Rect) -> bool {
+    r.x >= 0.0f32 && r.y >= 0.0f32 && r.w > 0.0f32 && r.h > 0.0f32 && r.x + r.w <= 1.00001f32 && r.y + r.h <= 1.00001f32
+}
+
+test "RTMDet output of any values gives only well formed boxes" {
+    let state: u64 = 5u64
+    let n: u64 = 40
+    let output: Vec<f32> = zeros(84u64 * n)
+    let found: Vec<Detection> = Vec.new()
+    let seen: u64 = 0u64
+    for _ in 0u64..200u64 {
+        for i in 0u64..output.len() {
+            state = state * 48_271u64 % 2_147_483_647u64
+            output[i] = hostile(state)
+        }
+        decode_rtmdet(output.view_of(), plain(), decode_defaults(), mut found)?
+        seen += found.len()
+        for d in found { assert inside_picture(d.rect) && d.score > 0.0f32 && d.score <= 1.0f32 }
+    }
+    assert seen > 0u64
+}
+
+test "passes over one picture merge" {
+    let a: Detection = Detection { label: Label.Person, score: 0.4f32, rect: Rect { x: 0.1f32, y: 0.1f32, w: 0.1f32, h: 0.2f32 } }
+    let b: Detection = Detection { label: Label.Person, score: 0.8f32, rect: Rect { x: 0.101f32, y: 0.1f32, w: 0.1f32, h: 0.2f32 } }
+    let c: Detection = Detection { label: Label.Dog, score: 0.3f32, rect: Rect { x: 0.6f32, y: 0.6f32, w: 0.1f32, h: 0.1f32 } }
+    let all: [Detection; 3] = [a, b, c]
+    let out: Vec<Detection> = Vec.new()
+    merge_detections(all, decode_defaults(), mut out)
+    assert out.len() == 2u64 && out[0].score == 0.8f32 && out[1].label is .Dog
+}
+
+/// Twelve YuNet outputs of zeros for a 640 by 640 input.
+priv fn silent() -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = Vec.new()
+    for width in [1u64, 1u64, 4u64, 10u64] {
+        for cells in [6400u64, 1600u64, 400u64] { out.push(zeros(cells * width)) }
+    }
+    out
+}
+
+test "a YuNet cell becomes a face with its box and points" {
+    let outputs: Vec<Vec<f32>> = silent()
+    // Stride 16 is level 1: column 10, row 5 of 40 columns.
+    let cell: u64 = 5u64 * 40u64 + 10u64
+    outputs[1][cell] = 0.81f32
+    outputs[4][cell] = 1.0f32
+    outputs[7][4u64 * cell] = 0.5f32
+    for k in 0u64..5u64 { outputs[10][10u64 * cell + 2u64 * k] = k.to_f32() }
+    let faces: Vec<Face> = Vec.new()
+    decode_yunet(outputs, yunet_spec(), plain(), 0.5f32, 10u64, mut faces)?
+    assert faces.len() == 1u64
+    let face: Face = faces[0]
+    assert near_to(face.score, 0.9f32, 1.0e-5f32)
+    assert near_to(face.rect.x * 640.0f32, 160.0f32, 0.01f32) && near_to(face.rect.y * 640.0f32, 72.0f32, 0.01f32)
+    assert near_to(face.rect.w * 640.0f32, 16.0f32, 0.01f32)
+    assert near_to(face.points[4].x * 640.0f32, 224.0f32, 0.01f32) && near_to(face.points[4].y * 640.0f32, 80.0f32, 0.01f32)
+}
+
+priv fn yunet_refuses(outputs: Vec<Vec<f32>>) -> bool {
+    let faces: Vec<Face> = Vec.new()
+    try {
+        decode_yunet(outputs, yunet_spec(), plain(), 0.5f32, 10u64, mut faces)?
+        false
+    } catch {
+        Invalid { message } => !message.is_empty()
+    }
+}
+
+test "YuNet outputs of wrong number or length are refused" {
+    let none: Vec<Vec<f32>> = Vec.new()
+    assert yunet_refuses(none)
+    for which in 0u64..12u64 {
+        let outputs: Vec<Vec<f32>> = silent()
+        let _ = outputs[which].try_pop()
+        assert yunet_refuses(outputs)
+    }
+    assert !yunet_refuses(silent())
+}
+
+test "YuNet outputs of any values give only well formed faces" {
+    let state: u64 = 9u64
+    let outputs: Vec<Vec<f32>> = silent()
+    let faces: Vec<Face> = Vec.new()
+    for _ in 0u64..3u64 {
+        for o in 0u64..12u64 {
+            for i in 0u64..outputs[o].len() {
+                state = state * 48_271u64 % 2_147_483_647u64
+                outputs[o][i] = hostile(state)
+            }
+        }
+        decode_yunet(outputs, yunet_spec(), plain(), 0.5f32, 20u64, mut faces)?
+        for f in faces { assert inside_picture(f.rect) && f.score > 0.0f32 && f.score <= 1.0f32 }
+    }
+}
+
+/// The reference points turned by a quarter, twice as large and moved, as fractions of a 640 square.
+priv fn turned() -> [Point; 5] {
+    let out: [Point; 5] = [Point { x: 0.0f32, y: 0.0f32 }; 5]
+    for k in 0u64..5u64 {
+        let r: Point = reference(k)
+        out[k] = Point { x: (400.0f32 - 2.0f32 * r.y) / 640.0f32, y: (100.0f32 + 2.0f32 * r.x) / 640.0f32 }
+    }
+    out
+}
+
+test "face alignment undoes the turn, size and position of a face" {
+    // With a 96 by 112 input one model pixel is one aligned pixel, shifted by the 8 columns left out.
+    let .Some(map) = face_alignment(turned(), packed_layout(640u64, 640u64), 96u64, 112u64) else { assert false; return }
+    for k in 0u64..5u64 {
+        let r: Point = reference(k)
+        let i: f32 = r.x - 8.0f32
+        let j: f32 = r.y
+        let x: f32 = map.a * i + map.b * j + map.c
+        let y: f32 = map.d * i + map.e * j + map.f
+        assert near_to(x, turned()[k].x * 640.0f32, 0.05f32) && near_to(y, turned()[k].y * 640.0f32, 0.05f32)
+    }
+    let same: [Point; 5] = [Point { x: 0.5f32, y: 0.5f32 }; 5]
+    assert face_alignment(same, packed_layout(640u64, 640u64), 128u64, 128u64) is .None
+    let bad: [Point; 5] = turned()
+    bad[2] = Point { x: std.f32.sqrt(-1.0f32), y: 0.0f32 }
+    assert face_alignment(bad, packed_layout(640u64, 640u64), 128u64, 128u64) is .None
+}
+
+test "embeddings are compared by their angle" {
+    let a: [f32; 2] = [3.0f32, 4.0f32]
+    let b: [f32; 2] = [6.0f32, 8.0f32]
+    let c: [f32; 2] = [-4.0f32, 3.0f32]
+    let zero: [f32; 2] = [0.0f32; 2]
+    let other: [f32; 3] = [1.0f32; 3]
+    let bad: [f32; 2] = [std.f32.sqrt(-1.0f32), 1.0f32]
+    let .Some(same) = cosine(a, b) else { assert false; return }
+    let .Some(square) = cosine(a, c) else { assert false; return }
+    assert near_to(same, 1.0f32, 1.0e-6f32) && near_to(square, 0.0f32, 1.0e-6f32)
+    assert cosine(a, zero) is .None && cosine(a, other) is .None && cosine(a, bad) is .None
+    let values: [f32; 2] = [3.0f32, 4.0f32]
+    assert normalize(mut values) && near_to(values[0], 0.6f32, 1.0e-6f32) && near_to(values[1], 0.8f32, 1.0e-6f32)
+    let nothing: [f32; 2] = [0.0f32; 2]
+    assert !normalize(mut nothing)
+}
+
+priv fn person(id: i64, x: f32, y: f32) -> Known {
+    let e: Vec<f32> = Vec.new()
+    e.push(x)
+    e.push(y)
+    let all: Vec<Vec<f32>> = Vec.new()
+    all.push(move e)
+    Known { person: id, embeddings: move all }
+}
+
+test "a match needs the threshold and a margin over every other person" {
+    let known: Vec<Known> = Vec.new()
+    known.push(person(1i64, 1.0f32, 0.0f32))
+    known.push(person(2i64, 0.0f32, 1.0f32))
+    let close: [f32; 2] = [0.95f32, 0.31f32]
+    let .Some(found) = match_known(close, known, 0.6f32, 0.1f32) else { assert false; return }
+    assert found.person == 1i64 && near_to(found.similarity, 0.95f32, 0.01f32)
+    let between: [f32; 2] = [0.72f32, 0.69f32]
+    assert match_known(between, known, 0.6f32, 0.1f32) is .None
+    assert match_known(close, known, 0.99f32, 0.1f32) is .None
+    // Two entries of the same person do not compete.
+    known.push(person(1i64, 0.99f32, 0.14f32))
+    assert match_known(close, known, 0.6f32, 0.1f32) is .Some(_)
+    let nobody: Vec<Known> = Vec.new()
+    assert match_known(close, nobody, 0.0f32, 0.0f32) is .None
+}

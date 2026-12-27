@@ -1,0 +1,249 @@
+/// Tests of the motion detector on synthetic pictures: a textured street with sensor noise.
+namespace vision
+
+priv const PW: u64 = 640
+
+priv const PH: u64 = 360
+
+/// A square to paint over the background.
+@derive(Copy)
+priv struct Patch {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+    value: u8
+}
+
+priv fn next_random(mut state: u64) -> u64 {
+    state = state % 2_147_483_647u64 * 48_271u64 % 2_147_483_647u64
+    state
+}
+
+/// Fills `out` with the scene: blocks of different brightness, scaled by `gain` and shifted by `offset`,
+/// noise of up to `noise` steps either way, and the patches.
+priv fn scene(mut out: Vec<u8>, mut state: u64, gain: f32, offset: f32, noise: u64, patches: [Patch]) {
+    out.clear()
+    for y in 0u64..PH {
+        for x in 0u64..PW {
+            let base: f32 = (40u64 + (x / 40u64 * 37u64 + y / 30u64 * 61u64) % 150u64).to_f32()
+            let value: f32 = base * gain + offset
+            for patch in patches {
+                if x >= patch.x && x < patch.x + patch.w && y >= patch.y && y < patch.y + patch.h { value = patch.value.to_f32() }
+            }
+            if noise > 0u64 {
+                value += (next_random(mut state) % (2u64 * noise + 1u64)).to_f32() - noise.to_f32()
+            }
+            out.push(fclamp(value, 0.0f32, 255.0f32).to_u8())
+        }
+    }
+}
+
+priv fn look(mut motion: Motion, picture: Vec<u8>, at: i64, mut result: MotionResult) fails { Invalid } {
+    update(mut motion, picture.view_of(), PW, PH, PW, at * 200_000i64, mut result)?
+}
+
+test "noise and a slow change of light are not motion" {
+    let motion: Motion = Motion.new(motion_defaults())
+    let result: MotionResult = motion_result()
+    let picture: Vec<u8> = Vec.new()
+    let state: u64 = 7u64
+    let none: [Patch; 0] = []
+    scene(mut picture, mut state, 1.0f32, 0.0f32, 4u64, none)
+    look(mut motion, picture, 0i64, mut result)?
+    assert result.global_change && result.activity == 0u8
+    for i in 1u64..60u64 {
+        // The light rises by half over twelve seconds.
+        scene(mut picture, mut state, 1.0f32 + i.to_f32() * 0.008f32, i.to_f32() * 0.3f32, 4u64, none)
+        look(mut motion, picture, i.to_i64(), mut result)?
+        assert !result.global_change
+        assert result.activity == 0u8 && result.regions.is_empty()
+    }
+}
+
+test "a sudden exposure step is not motion" {
+    let motion: Motion = Motion.new(motion_defaults())
+    let result: MotionResult = motion_result()
+    let picture: Vec<u8> = Vec.new()
+    let state: u64 = 11u64
+    let none: [Patch; 0] = []
+    for i in 0u64..5u64 {
+        scene(mut picture, mut state, 1.0f32, 0.0f32, 2u64, none)
+        look(mut motion, picture, i.to_i64(), mut result)?
+    }
+    scene(mut picture, mut state, 1.3f32, 12.0f32, 2u64, none)
+    look(mut motion, picture, 5i64, mut result)?
+    assert result.regions.is_empty() && result.activity == 0u8
+}
+
+test "a change of the whole picture is learned, not reported" {
+    let motion: Motion = Motion.new(motion_defaults())
+    let result: MotionResult = motion_result()
+    let picture: Vec<u8> = Vec.new()
+    let state: u64 = 13u64
+    let none: [Patch; 0] = []
+    scene(mut picture, mut state, 1.0f32, 0.0f32, 2u64, none)
+    look(mut motion, picture, 0i64, mut result)?
+    // Infrared switching turns the brightness of surfaces around.
+    scene(mut picture, mut state, -1.0f32, 230.0f32, 2u64, none)
+    look(mut motion, picture, 1i64, mut result)?
+    assert result.global_change && result.regions.is_empty() && result.activity == 0u8
+    scene(mut picture, mut state, -1.0f32, 230.0f32, 2u64, none)
+    look(mut motion, picture, 2i64, mut result)?
+    assert !result.global_change && result.regions.is_empty()
+}
+
+test "a small person walking far away is found where they are" {
+    let motion: Motion = Motion.new(motion_defaults())
+    let result: MotionResult = motion_result()
+    let picture: Vec<u8> = Vec.new()
+    let state: u64 = 17u64
+    let none: [Patch; 0] = []
+    for i in 0u64..5u64 {
+        scene(mut picture, mut state, 1.0f32, 0.0f32, 3u64, none)
+        look(mut motion, picture, i.to_i64(), mut result)?
+    }
+    for i in 0u64..40u64 {
+        // 10 by 24 pixels of 640 by 360, two pixels a picture.
+        let walker: [Patch; 1] = [Patch { x: 200u64 + 2u64 * i, y: 100, w: 10, h: 24, value: 235u8 }]
+        scene(mut picture, mut state, 1.0f32, 0.0f32, 3u64, walker)
+        look(mut motion, picture, (5u64 + i).to_i64(), mut result)?
+        assert result.activity > 0u8 && result.score > 0.0f32 && !result.regions.is_empty()
+        let box: Rect = result.regions[0]
+        let middle: Point = Point { x: (205.0f32 + 2.0f32 * i.to_f32()) / 640.0f32, y: 112.0f32 / 360.0f32 }
+        assert middle.x > box.x && middle.x < box.x + box.w && middle.y > box.y && middle.y < box.y + box.h
+    }
+}
+
+test "something that stays becomes background" {
+    let options: MotionOptions = motion_defaults()
+    options.absorb_s = 2.0f32
+    let motion: Motion = Motion.new(options)
+    let result: MotionResult = motion_result()
+    let picture: Vec<u8> = Vec.new()
+    let state: u64 = 19u64
+    let none: [Patch; 0] = []
+    scene(mut picture, mut state, 1.0f32, 0.0f32, 0u64, none)
+    look(mut motion, picture, 0i64, mut result)?
+    let box: [Patch; 1] = [Patch { x: 300, y: 200, w: 60, h: 40, value: 250u8 }]
+    scene(mut picture, mut state, 1.0f32, 0.0f32, 0u64, box)
+    look(mut motion, picture, 1i64, mut result)?
+    assert !result.regions.is_empty()
+    for i in 2u64..50u64 { look(mut motion, picture, i.to_i64(), mut result)? }
+    assert result.regions.is_empty() && result.activity == 0u8
+}
+
+test "motion in a masked area is ignored, outside it is not" {
+    let motion: Motion = Motion.new(motion_defaults())
+    let left: Vec<Point> = Vec.new()
+    left.push(Point { x: 0.0f32, y: 0.0f32 })
+    left.push(Point { x: 0.5f32, y: 0.0f32 })
+    left.push(Point { x: 0.5f32, y: 1.0f32 })
+    left.push(Point { x: 0.0f32, y: 1.0f32 })
+    let polygons: Vec<Vec<Point>> = Vec.new()
+    polygons.push(move left)
+    set_mask(mut motion, polygons)
+    let result: MotionResult = motion_result()
+    let picture: Vec<u8> = Vec.new()
+    let state: u64 = 23u64
+    let none: [Patch; 0] = []
+    scene(mut picture, mut state, 1.0f32, 0.0f32, 2u64, none)
+    look(mut motion, picture, 0i64, mut result)?
+    let hidden: [Patch; 1] = [Patch { x: 100, y: 100, w: 40, h: 80, value: 240u8 }]
+    scene(mut picture, mut state, 1.0f32, 0.0f32, 2u64, hidden)
+    look(mut motion, picture, 1i64, mut result)?
+    assert result.regions.is_empty() && result.activity == 0u8
+    let shown: [Patch; 1] = [Patch { x: 500, y: 100, w: 40, h: 80, value: 240u8 }]
+    scene(mut picture, mut state, 1.0f32, 0.0f32, 2u64, shown)
+    look(mut motion, picture, 2i64, mut result)?
+    assert result.regions.len() == 1u64 && result.regions[0].x >= 0.5f32
+}
+
+priv fn motion_refusal(width: u64, height: u64, stride: u64, len: u64) -> bool {
+    let motion: Motion = Motion.new(motion_defaults())
+    let result: MotionResult = motion_result()
+    let picture: Vec<u8> = Vec.new()
+    for _ in 0u64..len { picture.push(128u8) }
+    try {
+        update(mut motion, picture.view_of(), width, height, stride, 0i64, mut result)?
+        false
+    } catch {
+        Invalid { message } => !message.is_empty()
+    }
+}
+
+test "pictures of odd and wrong sizes" {
+    assert motion_refusal(0u64, 0u64, 0u64, 0u64)
+    assert motion_refusal(7u64, 100u64, 7u64, 700u64)
+    assert motion_refusal(640u64, 360u64, 600u64, 640u64 * 360u64)
+    assert motion_refusal(640u64, 360u64, 640u64, 640u64 * 359u64)
+    assert motion_refusal(9000u64, 9000u64, 9000u64, 100u64)
+    assert motion_refusal(640u64, 360u64, 18_446_744_073_709_551_615u64, 100u64)
+    for width in [8u64, 9u64, 321u64, 641u64, 2000u64] {
+        assert !motion_refusal(width, 8u64, width, width * 8u64)
+    }
+}
+
+/// A still textured picture, then the same with `thing` in it: whether a detector of `level` reports it.
+priv fn notices(level: str, thing: Patch) -> bool fails { Invalid } {
+    let motion: Motion = Motion.new(motion_options(level))
+    let result: MotionResult = motion_result()
+    let picture: Vec<u8> = Vec.new()
+    let state: u64 = 29u64
+    let none: [Patch; 0] = []
+    for i in 0u64..5u64 {
+        scene(mut picture, mut state, 1.0f32, 0.0f32, 1u64, none)
+        look(mut motion, picture, i.to_i64(), mut result)?
+    }
+    let shown: [Patch; 1] = [thing]
+    scene(mut picture, mut state, 1.0f32, 0.0f32, 1u64, shown)
+    look(mut motion, picture, 5i64, mut result)?
+    !result.regions.is_empty()
+}
+
+test "high sensitivity finds a faint and a tiny thing that normal misses" {
+    // the background there is 108
+    let faint: Patch = Patch { x: 200, y: 96, w: 24, h: 16, value: 117u8 }
+    assert notices("high", faint)? && !notices("normal", faint)? && !notices("low", faint)?
+    let tiny: Patch = Patch { x: 200, y: 96, w: 4, h: 2, value: 235u8 }
+    assert notices("high", tiny)? && !notices("normal", tiny)?
+}
+
+test "low sensitivity ignores a small thing that normal reports and still sees a person" {
+    let small: Patch = Patch { x: 200, y: 96, w: 6, h: 4, value: 235u8 }
+    assert notices("normal", small)? && !notices("low", small)?
+    let person: Patch = Patch { x: 200, y: 96, w: 16, h: 40, value: 235u8 }
+    assert notices("low", person)? && notices("normal", person)?
+}
+
+test "high sensitivity gives nothing on noise and a slow change of light" {
+    for noise in [1u64, 2u64, 4u64, 8u64] {
+        let motion: Motion = Motion.new(motion_options("high"))
+        let result: MotionResult = motion_result()
+        let picture: Vec<u8> = Vec.new()
+        let state: u64 = 31u64 + noise
+        let none: [Patch; 0] = []
+        scene(mut picture, mut state, 1.0f32, 0.0f32, noise, none)
+        look(mut motion, picture, 0i64, mut result)?
+        for i in 1u64..60u64 {
+            scene(mut picture, mut state, 1.0f32 + i.to_f32() * 0.008f32, i.to_f32() * 0.3f32, noise, none)
+            look(mut motion, picture, i.to_i64(), mut result)?
+            assert !result.global_change
+            assert result.activity == 0u8 && result.regions.is_empty()
+        }
+    }
+}
+
+test "the levels of sensitivity are ordered and an unknown one is normal" {
+    let low: MotionOptions = motion_options("low")
+    let normal: MotionOptions = motion_options("normal")
+    let high: MotionOptions = motion_options("high")
+    assert high.min_difference < normal.min_difference && normal.min_difference < low.min_difference
+    assert high.block_pixels < normal.block_pixels && normal.block_pixels < low.block_pixels
+    let other: MotionOptions = motion_options("loud")
+    let usual: MotionOptions = motion_defaults()
+    for options in [normal, other] {
+        assert options.min_difference == usual.min_difference && options.block_pixels == usual.block_pixels
+        assert options.noise_factor == usual.noise_factor
+    }
+}

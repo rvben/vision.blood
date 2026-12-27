@@ -1,0 +1,11 @@
+namespace example
+
+fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tracker = vision.Tracker.new(vision.tracker_defaults())
+    let box = vision.Rect { x: 0.2f32, y: 0.1f32, w: 0.1f32, h: 0.4f32 }
+    let people = [vision.Detection { label: .Person, score: 0.95f32, rect: box }]
+    vision.track(mut tracker, 0, people)
+    vision.track(mut tracker, 200, people)
+    let count = tracker.tracks().len()
+    std.sys.Stdio.write_out("Tracks after two frames: $count\n")?
+}

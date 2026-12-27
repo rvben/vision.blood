@@ -1,0 +1,76 @@
+/// Comparison of embeddings and matching against known people.
+namespace vision
+
+/// Scales `values` to length 1. `false`, leaving them as they are, when they are empty, all zero or not all
+/// numbers.
+pub fn normalize(mut values: [f32]) -> bool {
+    let sum: f64 = 0.0f64
+    for v in values {
+        if !std.f32.is_finite(v) { return false }
+        sum += v.to_f64() * v.to_f64()
+    }
+    if !(sum > 1.0e-20f64) { return false }
+    let length: f64 = std.f64.sqrt(sum)
+    for v in mut values { v = (v.to_f64() / length).to_f32() }
+    true
+}
+
+/// The cosine of the angle between two embeddings, -1 to 1. `.None` when their lengths differ or one of
+/// them is empty, zero or not all numbers.
+pub fn cosine(a: [f32], b: [f32]) -> Option<f32> {
+    if a.len() != b.len() { return .None }
+    let dot: f64 = 0.0f64
+    let aa: f64 = 0.0f64
+    let bb: f64 = 0.0f64
+    for i in 0u64..a.len() {
+        let x: f64 = a[i].to_f64()
+        let y: f64 = b[i].to_f64()
+        dot += x * y
+        aa += x * x
+        bb += y * y
+    }
+    let size: f64 = aa * bb
+    if !(size > 1.0e-30f64 && std.f64.is_finite(size) && std.f64.is_finite(dot)) { return .None }
+    .Some(fclamp((dot / std.f64.sqrt(size)).to_f32(), -1.0f32, 1.0f32))
+}
+
+/// A person and the embeddings taken of them.
+pub struct Known {
+    pub person: i64
+    pub embeddings: Vec<Vec<f32>>
+}
+
+/// A person an embedding belongs to.
+@derive(Copy)
+pub struct Match {
+    pub person: i64
+    pub similarity: f32
+}
+
+/// The person whose most similar embedding is closest to `probe`, if that similarity is at least
+/// `threshold` and exceeds that of every other person by at least `margin`.
+pub fn match_known(probe: [f32], known: Vec<Known>, threshold: f32, margin: f32) -> Option<Match> {
+    let best: Option<Match> = .None
+    let second: f32 = -2.0f32
+    for one in known {
+        let own: f32 = -2.0f32
+        for embedding in one.embeddings {
+            if cosine(probe, embedding.view_of()) is .Some(s) { own = fmax(own, s) }
+        }
+        if own < -1.0f32 { continue }
+        match best {
+            .Some(leader) => {
+                if own > leader.similarity {
+                    // Two entries of one person do not compete.
+                    if leader.person != one.person { second = fmax(second, leader.similarity) }
+                    best = .Some(Match { person: one.person, similarity: own })
+                } else if leader.person != one.person {
+                    second = fmax(second, own)
+                }
+            }
+            .None => { best = .Some(Match { person: one.person, similarity: own }) }
+        }
+    }
+    let .Some(found) = best else { return .None }
+    if found.similarity >= threshold && found.similarity - second >= margin { .Some(found) } else { .None }
+}

@@ -1,0 +1,444 @@
+/// Tests of the tracker, the zones and the events, from made up detections at five pictures a second.
+namespace vision
+
+priv fn at_box(label: Label, score: f32, x: f32, y: f32) -> Detection {
+    Detection { label: label, score: score, rect: Rect { x: x, y: y, w: 0.05f32, h: 0.15f32 } }
+}
+
+priv fn step(mut tracker: Tracker, n: i64, found: [Detection]) {
+    track(mut tracker, n * 200i64, found)
+}
+
+priv fn square(left: f32, right: f32) -> Vec<Point> {
+    let out: Vec<Point> = Vec.new()
+    out.push(Point { x: left, y: 0.0f32 })
+    out.push(Point { x: right, y: 0.0f32 })
+    out.push(Point { x: right, y: 1.0f32 })
+    out.push(Point { x: left, y: 1.0f32 })
+    out
+}
+
+priv fn zone(name: str, kind: ZoneKind, left: f32, right: f32, loiter_ms: i64) -> Zone {
+    Zone { name: name.clone(), corners: square(left, right), kind: kind, labels: Vec.new(), loiter_ms: loiter_ms }
+}
+
+test "two walkers keep their ids across misses and a weak detection" {
+    let tracker: Tracker = Tracker.new(tracker_defaults())
+    let none: [Detection; 0] = []
+    for n in 0i64..30i64 {
+        let a: f32 = 0.1f32 + 0.02f32 * n.to_f32()
+        let b: f32 = 0.8f32 - 0.02f32 * n.to_f32()
+        if n == 10i64 || n == 11i64 {
+            step(mut tracker, n, none)
+            continue
+        }
+        let weak: f32 = if n == 15i64 { 0.2f32 } else { 0.8f32 }
+        let both: [Detection; 2] = [at_box(Label.Person, weak, a, 0.2f32), at_box(Label.Person, 0.7f32, b, 0.6f32)]
+        step(mut tracker, n, both)
+    }
+    let tracks: [Track] = tracker.tracks()
+    assert tracks.len() == 2u64
+    assert tracks[0].id == 1u64 && tracks[1].id == 2u64
+    assert tracks[0].confirmed && tracks[0].missed == 0u32 && !tracks[0].stationary && tracks[0].has_moved
+    assert tracks[0].rect.x > 0.6f32 && tracks[1].rect.x < 0.3f32
+}
+
+test "a fast walker at a low picture rate keeps one id" {
+    let tracker: Tracker = Tracker.new(tracker_defaults())
+    for n in 0i64..6i64 {
+        // Further than its own width between pictures.
+        let one: [Detection; 1] = [at_box(Label.Person, 0.8f32, 0.05f32 + 0.09f32 * n.to_f32(), 0.3f32)]
+        step(mut tracker, n * 3i64, one)
+    }
+    assert tracker.tracks().len() == 1u64 && tracker.tracks()[0].id == 1u64
+}
+
+test "weak detections start nothing, and a single picture is not an object" {
+    let tracker: Tracker = Tracker.new(tracker_defaults())
+    let weak: [Detection; 1] = [at_box(Label.Person, 0.3f32, 0.5f32, 0.5f32)]
+    step(mut tracker, 0i64, weak)
+    assert tracker.tracks().is_empty()
+    let once: [Detection; 1] = [at_box(Label.Person, 0.9f32, 0.5f32, 0.5f32)]
+    let none: [Detection; 0] = []
+    step(mut tracker, 1i64, once)
+    assert tracker.tracks().len() == 1u64 && !tracker.tracks()[0].confirmed
+    step(mut tracker, 4i64, none)
+    step(mut tracker, 8i64, none)
+    assert tracker.tracks().is_empty()
+}
+
+test "a parked car becomes stationary and survives being hidden" {
+    let tracker: Tracker = Tracker.new(tracker_defaults())
+    let none: [Detection; 0] = []
+    for n in 0i64..80i64 {
+        // It trembles by a hundredth, as a detector's boxes do.
+        let shake: f32 = if n % 2i64 == 0i64 { 0.0f32 } else { 0.005f32 }
+        let one: [Detection; 1] = [at_box(Label.Car, 0.8f32, 0.5f32 + shake, 0.5f32)]
+        step(mut tracker, n, one)
+    }
+    assert tracker.tracks()[0].stationary && !tracker.tracks()[0].has_moved
+    // Hidden for twenty seconds, then back as a truck.
+    for n in 80i64..180i64 { step(mut tracker, n, none) }
+    let back: [Detection; 1] = [at_box(Label.Truck, 0.6f32, 0.5f32, 0.5f32)]
+    step(mut tracker, 180i64, back)
+    assert tracker.tracks().len() == 1u64
+    assert tracker.tracks()[0].id == 1u64 && tracker.tracks()[0].label is .Car
+    for n in 181i64..600i64 { step(mut tracker, n, none) }
+    assert tracker.tracks().is_empty()
+}
+
+test "a polygon holds points inside it and only those" {
+    let corners: Vec<Point> = Vec.new()
+    corners.push(Point { x: 0.2f32, y: 0.2f32 })
+    corners.push(Point { x: 0.8f32, y: 0.2f32 })
+    corners.push(Point { x: 0.8f32, y: 0.8f32 })
+    assert polygon_contains(corners.view_of(), Point { x: 0.7f32, y: 0.3f32 })
+    assert !polygon_contains(corners.view_of(), Point { x: 0.3f32, y: 0.7f32 })
+    assert !polygon_contains(corners.view_of(), Point { x: 0.9f32, y: 0.3f32 })
+    let _ = corners.try_pop()
+    assert !polygon_contains(corners.view_of(), Point { x: 0.5f32, y: 0.2f32 })
+}
+
+test "include and exclude zones, by label and by the foot of the box" {
+    let zones: Vec<Zone> = Vec.new()
+    let rect: Rect = Rect { x: 0.1f32, y: 0.8f32, w: 0.1f32, h: 0.2f32 }
+    assert zones_allow(zones, rect, Label.Person)
+    zones.push(zone("yard", ZoneKind.Include, 0.0f32, 0.5f32, 0i64))
+    assert zones_allow(zones, rect, Label.Person)
+    assert !zones_allow(zones, Rect { x: 0.7f32, y: 0.5f32, w: 0.1f32, h: 0.2f32 }, Label.Person)
+    zones[0].labels.push(Label.Car)
+    assert zones_allow(zones, Rect { x: 0.7f32, y: 0.5f32, w: 0.1f32, h: 0.2f32 }, Label.Person)
+    zones.push(zone("road", ZoneKind.Exclude, 0.0f32, 0.3f32, 0i64))
+    assert !zones_allow(zones, rect, Label.Person)
+    let mask: Vec<Vec<Point>> = motion_mask(zones)
+    assert mask.len() == 1u64
+}
+
+priv fn watch_step(mut tracker: Tracker, mut watch: ZoneWatch, zones: Vec<Zone>, n: i64, x: f32, mut changes: Vec<ZoneChange>) {
+    let one: [Detection; 1] = [at_box(Label.Person, 0.8f32, x, 0.5f32)]
+    step(mut tracker, n, one)
+    update_zones(mut watch, zones, n * 200i64, tracker.tracks(), mut changes)
+}
+
+test "entering, loitering and leaving happen once, without flapping" {
+    let zones: Vec<Zone> = Vec.new()
+    zones.push(zone("door", ZoneKind.Include, 0.5f32, 1.0f32, 2000i64))
+    let tracker: Tracker = Tracker.new(tracker_defaults())
+    let watch: ZoneWatch = ZoneWatch.new()
+    let changes: Vec<ZoneChange> = Vec.new()
+    for n in 0i64..5i64 { watch_step(mut tracker, mut watch, zones, n, 0.46f32, mut changes) }
+    assert changes.is_empty()
+    for n in 5i64..25i64 {
+        // The foot wobbles over the edge of the zone, one picture at a time.
+        let x: f32 = if n % 5i64 == 4i64 { 0.47f32 } else { 0.49f32 }
+        watch_step(mut tracker, mut watch, zones, n, x, mut changes)
+    }
+    assert changes.len() == 2u64
+    assert changes[0].event is .Entered && changes[1].event is .Loitering
+    assert changes[1].time_ms - changes[1].since_ms >= 2000i64
+    assert watch.inside(1u64, 0u64)
+    for n in 25i64..30i64 { watch_step(mut tracker, mut watch, zones, n, 0.42f32, mut changes) }
+    assert changes.len() == 3u64 && changes[2].event is .Left
+    assert !watch.inside(1u64, 0u64)
+    // Back in, and then the track is gone.
+    for n in 30i64..33i64 { watch_step(mut tracker, mut watch, zones, n, 0.49f32, mut changes) }
+    assert changes.len() == 4u64 && changes[3].event is .Entered
+    let gone: [Track; 0] = []
+    update_zones(mut watch, zones, 60_000i64, gone, mut changes)
+    assert changes.len() == 5u64 && changes[4].event is .Left
+}
+
+/// A short word per change, in order.
+priv fn story(changes: Vec<Change>) -> str {
+    let out: str = ""
+    for change in changes {
+        let word: str = match change {
+            .ActivityOpened { activity } => "A+"
+            .ActivityUpdated { activity } => ""
+            .ActivityClosed { activity } => "A-"
+            .EventOpened { event } => "E+"
+            .EventUpdated { event, new_best } => ""
+            .EventClosed { event } => "E-"
+        }
+        out = out.concat(word)
+    }
+    out
+}
+
+priv fn see(mut tracker: Tracker, mut events: Events, zones: Vec<Zone>, n: i64, found: [Detection], mut changes: Vec<Change>) {
+    step(mut tracker, n, found)
+    let none: [f32; 0] = []
+    observe(mut events, n * 200i64, tracker.tracks(), none, [], zones, mut changes)
+}
+
+priv fn closed_event(changes: Vec<Change>, number: u64) -> Option<Event> {
+    for change in changes {
+        match change {
+            .EventClosed { event } => {
+                if event.number == number { return .Some(copy_event(event)) }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn closed_activity(changes: Vec<Change>) -> Option<Activity> {
+    for change in changes {
+        match change {
+            .ActivityClosed { activity } => { return .Some(copy_activity(activity)) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+test "events of one camera make one activity until ninety quiet seconds" {
+    let tracker: Tracker = Tracker.new(tracker_defaults())
+    let events: Events = Events.new()
+    let zones: Vec<Zone> = Vec.new()
+    zones.push(zone("path", ZoneKind.Include, 0.0f32, 1.0f32, 0i64))
+    let changes: Vec<Change> = Vec.new()
+    let none: [Detection; 0] = []
+    for n in 0i64..20i64 {
+        let one: [Detection; 1] = [at_box(Label.Person, 0.6f32 + 0.01f32 * n.to_f32(), 0.1f32 + 0.02f32 * n.to_f32(), 0.3f32)]
+        see(mut tracker, mut events, zones, n, one, mut changes)
+    }
+    for n in 20i64..200i64 { see(mut tracker, mut events, zones, n, none, mut changes) }
+    assert story(changes) == "A+E+E-"
+    // A dog, forty seconds after the person left.
+    for n in 200i64..210i64 {
+        let dog: [Detection; 1] = [at_box(Label.Dog, 0.7f32, 0.3f32, 0.5f32)]
+        see(mut tracker, mut events, zones, n, dog, mut changes)
+    }
+    for n in 210i64..700i64 { see(mut tracker, mut events, zones, n, none, mut changes) }
+    assert story(changes) == "A+E+E-E+E-A-"
+    let .Some(first) = closed_event(changes, 1u64) else { assert false; return }
+    assert first.label is .Person && first.activity == 1u64 && first.zones.len() == 1u64 && first.zones[0] == "path"
+    // The third picture confirms it; the last one is picture 19.
+    assert first.started_ms == 400i64
+    assert first.ended_ms is .Some(3800i64)
+    assert first.best_ms > 400i64 && first.score > 0.78f32
+    assert first.path.len() > 3u64 && first.path.len() <= 18u64
+    let .Some(activity) = closed_activity(changes) else { assert false; return }
+    assert activity.event_count == 2u64 && activity.labels.len() == 2u64 && !activity.doorbell
+    assert activity.started_ms == 400i64 && activity.ended_ms is .Some(41_800i64)
+}
+
+test "a parked car makes no event, an arriving one ends when it stops" {
+    let tracker: Tracker = Tracker.new(tracker_defaults())
+    let events: Events = Events.new()
+    let zones: Vec<Zone> = Vec.new()
+    let changes: Vec<Change> = Vec.new()
+    for n in 0i64..100i64 {
+        let parked: [Detection; 1] = [at_box(Label.Car, 0.9f32, 0.7f32, 0.3f32)]
+        see(mut tracker, mut events, zones, n, parked, mut changes)
+    }
+    assert changes.is_empty()
+    for n in 100i64..700i64 {
+        // Drives in for four seconds and stays.
+        let x: f32 = 0.05f32 + 0.015f32 * std.num.min(n - 100i64, 20i64).to_f32()
+        let both: [Detection; 2] = [at_box(Label.Car, 0.9f32, 0.7f32, 0.3f32), at_box(Label.Car, 0.8f32, x, 0.6f32)]
+        see(mut tracker, mut events, zones, n, both, mut changes)
+    }
+    assert story(changes) == "A+E+E-A-"
+    let .Some(event) = closed_event(changes, 1u64) else { assert false; return }
+    let .Some(ended) = event.ended_ms else { assert false; return }
+    // It came to rest at picture 120.
+    assert ended >= 23_000i64 && ended <= 24_000i64
+}
+
+test "a doorbell press is an event, and finishing closes what is open" {
+    let tracker: Tracker = Tracker.new(tracker_defaults())
+    let events: Events = Events.new()
+    let zones: Vec<Zone> = Vec.new()
+    let changes: Vec<Change> = Vec.new()
+    for n in 0i64..5i64 {
+        let one: [Detection; 1] = [at_box(Label.Person, 0.8f32, 0.4f32, 0.3f32)]
+        see(mut tracker, mut events, zones, n, one, mut changes)
+    }
+    press_doorbell(mut events, 1000i64, mut changes)
+    finish(mut events, mut changes)
+    assert story(changes) == "A+E+E+E-E-A-"
+    let .Some(activity) = closed_activity(changes) else { assert false; return }
+    assert activity.doorbell && activity.event_count == 2u64 && activity.ended_ms is .Some(1000i64)
+    press_doorbell(mut events, 500_000i64, mut changes)
+    let none: [Track; 0] = []
+    let clear: [f32; 0] = []
+    observe(mut events, 590_000i64, none, clear, [], zones, mut changes)
+    assert story(changes) == "A+E+E+E-E-A-A+E+E-A-"
+}
+
+test "a sound goes on until it stops, together with what is seen" {
+    let tracker: Tracker = Tracker.new(tracker_defaults())
+    let events: Events = Events.new()
+    let zones: Vec<Zone> = Vec.new()
+    let changes: Vec<Change> = Vec.new()
+    for n in 0i64..5i64 {
+        let one: [Detection; 1] = [at_box(Label.Person, 0.8f32, 0.4f32, 0.3f32)]
+        see(mut tracker, mut events, zones, n, one, mut changes)
+    }
+    begin_sound(mut events, 1000i64, Label.Barking, 0.7f32, mut changes)
+    begin_sound(mut events, 2000i64, Label.Barking, 0.9f32, mut changes)
+    begin_sound(mut events, 2500i64, Label.Crying, 0.6f32, mut changes)
+    assert story(changes) == "A+E+E+E+"
+    // the person leaves, both sounds go on
+    let none: [Track; 0] = []
+    let clear: [f32; 0] = []
+    observe(mut events, 600_000i64, none, clear, [], zones, mut changes)
+    assert story(changes) == "A+E+E+E+E-"
+    end_sound(mut events, 602_000i64, Label.Barking, mut changes)
+    end_sound(mut events, 603_000i64, Label.Barking, mut changes)
+    end_sound(mut events, 603_000i64, Label.Siren, mut changes)
+    finish(mut events, mut changes)
+    assert story(changes) == "A+E+E+E+E-E-E-A-"
+    let .Some(barking) = closed_event(changes, 2u64) else { assert false; return }
+    assert barking.label == Label.Barking && barking.started_ms == 1000i64 && barking.ended_ms is .Some(602_000i64)
+    assert barking.score == 0.7f32 && barking.best.w == 0.0f32 && barking.track == 0u64
+    // cut off by the end of the watch: it lasted as long as anybody looked
+    let .Some(crying) = closed_event(changes, 3u64) else { assert false; return }
+    assert crying.label == Label.Crying && crying.ended_ms is .Some(600_000i64)
+    let .Some(activity) = closed_activity(changes) else { assert false; return }
+    assert activity.event_count == 3u64 && activity.labels.len() == 3u64 && !activity.doorbell
+    // what is seen is the cover, not the sound
+    assert activity.cover == 1u64 && activity.ended_ms is .Some(602_000i64)
+}
+
+test "an activity of a sound alone closes when it has been quiet long enough" {
+    let events: Events = Events.new()
+    let zones: Vec<Zone> = Vec.new()
+    let changes: Vec<Change> = Vec.new()
+    let none: [Track; 0] = []
+    let clear: [f32; 0] = []
+    begin_sound(mut events, 5000i64, Label.SmokeAlarm, 0.9f32, mut changes)
+    // heard a little later, but it began earlier
+    begin_sound(mut events, 4000i64, Label.Siren, 0.9f32, mut changes)
+    end_sound(mut events, 6000i64, Label.Siren, mut changes)
+    observe(mut events, 300_000i64, none, clear, [], zones, mut changes)
+    end_sound(mut events, 300_500i64, Label.SmokeAlarm, mut changes)
+    observe(mut events, 390_499i64, none, clear, [], zones, mut changes)
+    assert story(changes) == "A+E+E+E-E-"
+    observe(mut events, 390_500i64, none, clear, [], zones, mut changes)
+    let .Some(activity) = closed_activity(changes) else { assert false; return }
+    assert activity.started_ms == 4000i64 && activity.ended_ms is .Some(300_500i64) && activity.cover == 1u64
+}
+
+test "every label is found by its name and position" {
+    let seen: u64 = 0
+    let heard: u64 = 0
+    for i in 0u64..100u64 {
+        let .Some(label) = Label.from_index(i) else { continue }
+        assert label.index() == i && Label.from_name(label.name()) is .Some(same) && same == label
+        if label.is_sound() { heard += 1 } else { seen += 1 }
+    }
+    assert seen == LABELS && heard == 8u64 && Label.from_name("smoke alarm") is .None
+}
+
+test "a better picture of an event is reported as the new best" {
+    let tracker: Tracker = Tracker.new(tracker_defaults())
+    let events: Events = Events.new()
+    let zones: Vec<Zone> = Vec.new()
+    let changes: Vec<Change> = Vec.new()
+    for n in 0i64..6i64 {
+        let score: f32 = if n == 4i64 { 0.95f32 } else { 0.6f32 }
+        let one: [Detection; 1] = [at_box(Label.Person, score, 0.4f32, 0.3f32)]
+        see(mut tracker, mut events, zones, n, one, mut changes)
+    }
+    let best: u64 = 0u64
+    for change in changes {
+        match change {
+            .EventUpdated { event, new_best } => {
+                if new_best {
+                    best += 1
+                    assert event.best_ms == 800i64
+                }
+            }
+            _ => {}
+        }
+    }
+    assert best == 1u64
+    let edge: Rect = Rect { x: 0.0f32, y: 0.3f32, w: 0.05f32, h: 0.15f32 }
+    let inner: Rect = Rect { x: 0.4f32, y: 0.3f32, w: 0.05f32, h: 0.15f32 }
+    assert picture_quality(0.8f32, edge, .None) < picture_quality(0.8f32, inner, .None)
+    assert picture_quality(0.8f32, inner, .Some(2.0f32)) < picture_quality(0.8f32, inner, .Some(30.0f32))
+}
+
+test "after finishing, events at an earlier time close on their own clock" {
+    let events: Events = Events.new()
+    let changes: Vec<Change> = Vec.new()
+    press_doorbell(mut events, 9_000_000i64, mut changes)
+    finish(mut events, mut changes)
+    changes.clear()
+    // the clock of the camera jumped back
+    press_doorbell(mut events, 1000i64, mut changes)
+    let none: [Track; 0] = []
+    let sharpness: [f32; 0] = []
+    let zones: Vec<Zone> = Vec.new()
+    observe(mut events, 1000i64 + QUIET_MS, none, sharpness, [], zones, mut changes)
+    let .Some(activity) = closed_activity(changes) else { assert false; return }
+    let .Some(ended) = activity.ended_ms else { assert false; return }
+    assert ended == 1000i64 && activity.number == 2u64
+}
+
+test "a person cut off at the side ranks below the same size whole, also when both touch the bottom" {
+    let whole = Rect { x: 0.3f32, y: 0.2f32, w: 0.5f32, h: 0.8f32 }
+    let side = Rect { x: 0.0f32, y: 0.2f32, w: 0.5f32, h: 0.8f32 }
+    assert picture_quality(0.9f32, whole, .None) > picture_quality(0.9f32, side, .None) * 1.1f32
+}
+
+/// A person who stands still in the picture, with `quiet` saying that this is a known mistake.
+priv fn doubted(mut tracker: Tracker, mut events: Events, zones: Vec<Zone>, n: i64, x: f32, quiet: bool, mut changes: Vec<Change>) {
+    let found: [Detection; 1] = [at_box(.Person, 0.8f32, x, 0.4f32)]
+    step(mut tracker, n, found)
+    let none: [f32; 0] = []
+    let low: [bool; 1] = [quiet]
+    observe(mut events, n * 200i64, tracker.tracks(), none, low, zones, mut changes)
+}
+
+/// "l" or "a" for every event as it was opened or updated.
+priv fn alertness(changes: Vec<Change>) -> str {
+    let out: str = ""
+    for c in changes {
+        match c {
+            .EventOpened { event } => { out = "${out}${if event.low { "L" } else { "A" }}" }
+            .EventUpdated { event, new_best: _ } => { out = "${out}${if event.low { "l" } else { "a" }}" }
+            _ => {}
+        }
+    }
+    out
+}
+
+test "a low event stays low until its track is not low, and an alert stays one" {
+    let tracker: Tracker = Tracker.new(tracker_defaults())
+    let events: Events = Events.new()
+    let zones: Vec<Zone> = Vec.new()
+    let changes: Vec<Change> = Vec.new()
+    for n in 0i64..15i64 { doubted(mut tracker, mut events, zones, n, 0.4f32, true, mut changes) }
+    let quiet: str = alertness(changes)
+    assert quiet.starts_with("L") && !quiet.contains("a") && !quiet.contains("A")
+    changes.clear()
+    doubted(mut tracker, mut events, zones, 15i64, 0.4f32, false, mut changes)
+    assert alertness(changes) == "a"
+    changes.clear()
+    for n in 16i64..40i64 { doubted(mut tracker, mut events, zones, n, 0.4f32, true, mut changes) }
+    let after: str = alertness(changes)
+    assert !after.is_empty() && !after.contains("l") && !after.contains("L")
+}
+
+test "a low event of an object that leaves its zones becomes an alert" {
+    let tracker: Tracker = Tracker.new(tracker_defaults())
+    let events: Events = Events.new()
+    let zones: Vec<Zone> = Vec.new()
+    zones.push(zone("left", .Include, 0.0f32, 0.34f32, 0i64))
+    let changes: Vec<Change> = Vec.new()
+    for n in 0i64..5i64 { doubted(mut tracker, mut events, zones, n, 0.3f32, true, mut changes) }
+    assert alertness(changes).starts_with("L")
+    changes.clear()
+    let x: f32 = 0.3f32
+    for n in 5i64..15i64 {
+        // out of the zone with the first step, so no picture of the event is taken any more
+        x += 0.06f32
+        doubted(mut tracker, mut events, zones, n, x, false, mut changes)
+    }
+    assert alertness(changes).starts_with("a")
+}

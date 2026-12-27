@@ -1,0 +1,141 @@
+/// YuNet face detector output, and the alignment of a face for the embedding model.
+namespace vision
+
+/// A face: its box and five points (the eyes, the nose and the corners of the mouth), in the order the
+/// detector gives them.
+@derive(Copy)
+pub struct Face {
+    pub score: f32
+    pub rect: Rect
+    pub points: [Point; 5]
+}
+
+priv const STRIDES: [u64; 3] = [8, 16, 32]
+
+/// Reads the twelve outputs of YuNet (2023mar) in the order the model declares them: `cls`, `obj`,
+/// `bbox` and `kps`, each for the strides 8, 16 and 32. `spec` is the input the model was given. Replaces
+/// what `out` holds, strongest first.
+pub fn decode_yunet(outputs: Vec<Vec<f32>>, spec: Spec, placement: Placement, threshold: f32, max: u64, mut out: Vec<Face>) fails { Invalid } {
+    out.clear()
+    if outputs.len() != 12u64 { fail Invalid { message: "the face detector gives 12 outputs" } }
+    if spec.width > 4096u64 || spec.height > 4096u64 { fail Invalid { message: "the model input is too large" } }
+    for level in 0u64..3u64 {
+        let cells: u64 = (spec.width / STRIDES[level]) * (spec.height / STRIDES[level])
+        if outputs[level].len() != cells || outputs[3u64 + level].len() != cells
+            || outputs[6u64 + level].len() != cells * 4u64 || outputs[9u64 + level].len() != cells * 10u64 {
+            fail Invalid { message: "a face detector output has the wrong length" }
+        }
+    }
+    let least: f32 = fmax(threshold, 0.05f32)
+    let found: Vec<Face> = Vec.new()
+    for level in 0u64..3u64 {
+        let stride: u64 = STRIDES[level]
+        let step: f32 = stride.to_f32()
+        let columns: u64 = spec.width / stride
+        for i in 0u64..outputs[level].len() {
+            let score: f32 = std.f32.sqrt(fclamp(outputs[level][i], 0.0f32, 1.0f32) * fclamp(outputs[3u64 + level][i], 0.0f32, 1.0f32))
+            if !(score >= least) { continue }
+            let col: f32 = (i % columns).to_f32()
+            let row: f32 = (i / columns).to_f32()
+            let b: u64 = 4u64 * i
+            let dx: f32 = outputs[6u64 + level][b]
+            let dy: f32 = outputs[6u64 + level][b + 1u64]
+            let lw: f32 = outputs[6u64 + level][b + 2u64]
+            let lh: f32 = outputs[6u64 + level][b + 3u64]
+            // A size above e^8 times the stride is no face.
+            if !(dx > -1.0e4f32 && dx < 1.0e4f32 && dy > -1.0e4f32 && dy < 1.0e4f32 && lw < 8.0f32 && lh < 8.0f32 && lw > -8.0f32 && lh > -8.0f32) {
+                continue
+            }
+            let cx: f32 = (col + dx) * step
+            let cy: f32 = (row + dy) * step
+            let w: f32 = std.f64.exp(lw.to_f64()).to_f32() * step
+            let h: f32 = std.f64.exp(lh.to_f64()).to_f32() * step
+            let rect: Rect = placement.rect(cx - w * 0.5f32, cy - h * 0.5f32, cx + w * 0.5f32, cy + h * 0.5f32)
+            if !(rect.w > 0.0f32 && rect.h > 0.0f32) { continue }
+            let points: [Point; 5] = [Point { x: 0.0f32, y: 0.0f32 }; 5]
+            let usable: bool = true
+            for k in 0u64..5u64 {
+                let px: f32 = outputs[9u64 + level][10u64 * i + 2u64 * k]
+                let py: f32 = outputs[9u64 + level][10u64 * i + 2u64 * k + 1u64]
+                if !(px > -1.0e4f32 && px < 1.0e4f32 && py > -1.0e4f32 && py < 1.0e4f32) { usable = false }
+                points[k] = placement.point((col + px) * step, (row + py) * step)
+            }
+            if usable { found.push(Face { score: score, rect: rect, points: points }) }
+        }
+    }
+    found.sort_by({ (a: Face, b: Face) -> std.Ordering => by_score(a.score, b.score) })
+    for face in found {
+        if out.len() >= std.num.min(max, MAX_BOXES) { break }
+        let covered: bool = for kept in out {
+            if kept.rect.iou(face.rect) > 0.4f32 { break true }
+        } else {
+            false
+        }
+        if !covered { out.push(face) }
+    }
+}
+
+/// Where the five points of an upright face lie in the aligned 112 by 112 picture.
+priv fn reference(k: u64) -> Point {
+    match k {
+        0 => Point { x: 38.2946f32, y: 51.6963f32 }
+        1 => Point { x: 73.5318f32, y: 51.5014f32 }
+        2 => Point { x: 56.0252f32, y: 71.7366f32 }
+        3 => Point { x: 41.5493f32, y: 92.3655f32 }
+        _ => Point { x: 70.7299f32, y: 92.2041f32 }
+    }
+}
+
+/// The mapping from a `width` by `height` input of the face embedding model to picture pixels, for a face
+/// with these points. The turn, size and position that bring the points closest to their places in an
+/// upright face are used; the model sees columns 8 to 104 of the 112 by 112 aligned face.
+///
+/// `.None` when the points coincide or are not numbers.
+pub fn face_alignment(points: [Point; 5], layout: Layout, width: u64, height: u64) -> Option<Affine> {
+    if width == 0u64 || height == 0u64 { return .None }
+    let pw: f32 = layout.width.to_f32()
+    let ph: f32 = layout.height.to_f32()
+    let mx: f32 = 0.0f32
+    let my: f32 = 0.0f32
+    let mu: f32 = 0.0f32
+    let mv: f32 = 0.0f32
+    for k in 0u64..5u64 {
+        let r: Point = reference(k)
+        mx += r.x / 5.0f32
+        my += r.y / 5.0f32
+        mu += points[k].x * pw / 5.0f32
+        mv += points[k].y * ph / 5.0f32
+    }
+    let dot: f32 = 0.0f32
+    let cross: f32 = 0.0f32
+    let spread: f32 = 0.0f32
+    for k in 0u64..5u64 {
+        let x: f32 = reference(k).x - mx
+        let y: f32 = reference(k).y - my
+        let u: f32 = points[k].x * pw - mu
+        let v: f32 = points[k].y * ph - mv
+        dot += x * u + y * v
+        cross += x * v - y * u
+        spread += x * x + y * y
+    }
+    // Picture pixels = [p -q; q p] * aligned + [tx ty].
+    let p: f32 = dot / spread
+    let q: f32 = cross / spread
+    let size: f32 = p * p + q * q
+    if !(size > 1.0e-4f32 && std.f32.is_finite(size) && std.f32.is_finite(mu) && std.f32.is_finite(mv)) { return .None }
+    let tx: f32 = mu - (p * mx - q * my)
+    let ty: f32 = mv - (q * mx + p * my)
+    // Aligned pixels per input pixel, and the aligned position of input pixel 0.
+    let kx: f32 = 96.0f32 / width.to_f32()
+    let ky: f32 = 112.0f32 / height.to_f32()
+    let x0: f32 = 8.0f32 + 0.5f32 * kx - 0.5f32
+    let y0: f32 = 0.5f32 * ky - 0.5f32
+    .Some(Affine {
+        a: p * kx,
+        b: -q * ky,
+        c: p * x0 - q * y0 + tx,
+        d: q * kx,
+        e: p * ky,
+        f: q * x0 + p * y0 + ty,
+    })
+}

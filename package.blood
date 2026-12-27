@@ -1,0 +1,8 @@
+/// Motion, detector input and output, tracks, zones and events. No host access: pictures, model output
+/// and times are arguments.
+Package {
+    name: "vision"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

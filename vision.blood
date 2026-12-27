@@ -1,0 +1,210 @@
+/// Motion, detections, tracks, zones and events.
+///
+/// Coordinates that leave this package are fractions of the picture, origin top left. Times are Unix
+/// time: `_ms` in milliseconds, `_us` in microseconds.
+namespace vision
+
+/// What a detection, track or event is. The last eight are heard, not seen.
+@derive(Copy, Eq)
+pub enum Label {
+    Person
+    Car
+    Truck
+    Bus
+    Motorcycle
+    Bicycle
+    Dog
+    Cat
+    Bird
+    Package
+    Doorbell
+    Crying
+    Barking
+    Meowing
+    Glass
+    SmokeAlarm
+    Siren
+    Scream
+    Knock
+}
+
+/// The number of labels before the first sound.
+pub const LABELS: u64 = 11
+/// The number of all labels.
+priv const ALL_LABELS: u64 = 19
+
+/// The name of a label in the API.
+pub fn Label.name(label: Label) -> str {
+    match label {
+        .Person => "person"
+        .Car => "car"
+        .Truck => "truck"
+        .Bus => "bus"
+        .Motorcycle => "motorcycle"
+        .Bicycle => "bicycle"
+        .Dog => "dog"
+        .Cat => "cat"
+        .Bird => "bird"
+        .Package => "package"
+        .Doorbell => "doorbell"
+        .Crying => "crying"
+        .Barking => "barking"
+        .Meowing => "meowing"
+        .Glass => "glass"
+        .SmokeAlarm => "smoke_alarm"
+        .Siren => "siren"
+        .Scream => "scream"
+        .Knock => "knock"
+    }
+}
+
+/// The position of a label, below `LABELS` unless it is a sound.
+pub fn Label.index(label: Label) -> u64 {
+    match label {
+        .Person => 0
+        .Car => 1
+        .Truck => 2
+        .Bus => 3
+        .Motorcycle => 4
+        .Bicycle => 5
+        .Dog => 6
+        .Cat => 7
+        .Bird => 8
+        .Package => 9
+        .Doorbell => 10
+        .Crying => 11
+        .Barking => 12
+        .Meowing => 13
+        .Glass => 14
+        .SmokeAlarm => 15
+        .Siren => 16
+        .Scream => 17
+        .Knock => 18
+    }
+}
+
+/// The label at a position, `.None` when there is none.
+pub fn Label.from_index(index: u64) -> Option<Label> {
+    match index {
+        0 => .Some(Label.Person)
+        1 => .Some(Label.Car)
+        2 => .Some(Label.Truck)
+        3 => .Some(Label.Bus)
+        4 => .Some(Label.Motorcycle)
+        5 => .Some(Label.Bicycle)
+        6 => .Some(Label.Dog)
+        7 => .Some(Label.Cat)
+        8 => .Some(Label.Bird)
+        9 => .Some(Label.Package)
+        10 => .Some(Label.Doorbell)
+        11 => .Some(Label.Crying)
+        12 => .Some(Label.Barking)
+        13 => .Some(Label.Meowing)
+        14 => .Some(Label.Glass)
+        15 => .Some(Label.SmokeAlarm)
+        16 => .Some(Label.Siren)
+        17 => .Some(Label.Scream)
+        18 => .Some(Label.Knock)
+        _ => .None
+    }
+}
+
+/// The label with this API name.
+pub fn Label.from_name(name: str) -> Option<Label> {
+    for i in 0u64..ALL_LABELS {
+        if Label.from_index(i) is .Some(label) {
+            if label.name() == name { return .Some(label) }
+        }
+    }
+    .None
+}
+
+/// Whether the label is a sound.
+pub fn Label.is_sound(label: Label) -> bool { label.index() >= LABELS }
+
+/// Whether the label is something that drives or is ridden.
+pub fn Label.is_vehicle(label: Label) -> bool {
+    label is .Car | .Truck | .Bus | .Motorcycle | .Bicycle
+}
+
+/// Whether a detector may call one object by either label from one picture to the next.
+pub fn Label.alike(a: Label, b: Label) -> bool {
+    if a == b { return true }
+    let large: bool = (a is .Car | .Truck | .Bus) && (b is .Car | .Truck | .Bus)
+    let pet: bool = (a is .Dog | .Cat) && (b is .Dog | .Cat)
+    large || pet
+}
+
+/// A point, as fractions of the picture.
+@derive(Copy)
+pub struct Point {
+    pub x: f32
+    pub y: f32
+}
+
+/// A box: left, top, width and height as fractions of the picture.
+@derive(Copy)
+pub struct Rect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// The whole picture.
+pub const FULL: Rect = Rect { x: 0.0f32, y: 0.0f32, w: 1.0f32, h: 1.0f32 }
+
+priv fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+priv fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// `v` limited to `low..=high`; `low` when `v` is not a number.
+priv fn fclamp(v: f32, low: f32, high: f32) -> f32 {
+    if !(v > low) { low } else if v > high { high } else { v }
+}
+
+/// The part of the box inside the picture; values that are not numbers become 0.
+pub fn Rect.clamped(r: Rect) -> Rect {
+    let left: f32 = fclamp(r.x, 0.0f32, 1.0f32)
+    let top: f32 = fclamp(r.y, 0.0f32, 1.0f32)
+    let right: f32 = fclamp(r.x + r.w, left, 1.0f32)
+    let bottom: f32 = fclamp(r.y + r.h, top, 1.0f32)
+    Rect { x: left, y: top, w: right - left, h: bottom - top }
+}
+
+/// Width times height; 0 for an empty box.
+pub fn Rect.area(r: Rect) -> f32 {
+    if r.w > 0.0f32 && r.h > 0.0f32 { r.w * r.h } else { 0.0f32 }
+}
+
+/// Intersection over union, 0 to 1.
+pub fn Rect.iou(a: Rect, b: Rect) -> f32 {
+    let w: f32 = fmin(a.x + a.w, b.x + b.w) - fmax(a.x, b.x)
+    let h: f32 = fmin(a.y + a.h, b.y + b.h) - fmax(a.y, b.y)
+    if !(w > 0.0f32 && h > 0.0f32) { return 0.0f32 }
+    let inter: f32 = w * h
+    let total: f32 = a.area() + b.area() - inter
+    if total > 0.0f32 { inter / total } else { 0.0f32 }
+}
+
+/// The smallest box around both.
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    let left: f32 = fmin(a.x, b.x)
+    let top: f32 = fmin(a.y, b.y)
+    Rect { x: left, y: top, w: fmax(a.x + a.w, b.x + b.w) - left, h: fmax(a.y + a.h, b.y + b.h) - top }
+}
+
+/// The middle of the box.
+pub fn Rect.center(r: Rect) -> Point {
+    Point { x: r.x + r.w * 0.5f32, y: r.y + r.h * 0.5f32 }
+}
+
+/// The middle of the lower edge: where an object stands.
+pub fn Rect.foot(r: Rect) -> Point {
+    Point { x: r.x + r.w * 0.5f32, y: r.y + r.h }
+}
+
+/// Why an argument was refused.
+pub struct Invalid {
+    pub message: str
+}
