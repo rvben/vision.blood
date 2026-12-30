@@ -101,11 +101,11 @@ priv fn similarity(a: f32, b: f32) -> f32 {
     fmin(a, b) / fmax(1.0e-9f32, fmax(a, b))
 }
 
-/// How well a detection fits a predicted box. Above 1 means the boxes overlap; between 0 and 1 they do
-/// not, but the detection is near enough for the time that passed.
+/// Overlap above five percent scores above one. Strong detections can also match by
+/// distance when motion or occlusion leaves little overlap.
 priv fn affinity(expected: Rect, found: Rect, seconds: f32, near: bool) -> f32 {
     let shared: f32 = expected.iou(found)
-    if shared > 0.1f32 { return 1.0f32 + shared }
+    if shared > 0.05f32 { return 1.0f32 + shared }
     if !near { return 0.0f32 }
     let a: Point = expected.center()
     let b: Point = found.center()
@@ -147,7 +147,9 @@ pub fn track(mut tracker: Tracker, time_ms: i64, found: [Detection]) {
                     // When objects overlap, the closer center can belong to a different-sized object.
                     // Compare both dimensions separately so a tall box and a wide one differ even at equal area.
                     let shape = similarity(t.rect.w, d.rect.w) + similarity(t.rect.h, d.rect.h)
-                    let claim = (if t.confirmed { fits + 0.05f32 } else { fits }) + 0.4f32 * shape
+                    // A car can be classified as a truck. Prefer its own label when both are nearby.
+                    let label = if t.label == d.label { 0.5f32 } else { 0.0f32 }
+                    let claim = (if t.confirmed { fits + 0.05f32 } else { fits }) + 0.4f32 * shape + label
                     tracker.pairs.push(Pair { affinity: claim, track: i, found: j })
                 }
             }

@@ -17,8 +17,9 @@ Use `Tracker.tracks` to inspect live tracks, including tentative tracks.
 Coordinates are fractions of the picture with the origin at top left. Supply
 timestamps in milliseconds to the tracker, in order.
 
-The tracker uses motion, overlap and similarity in width and height to match
-detections. IDs can change when objects cross or disappear. Check `missed` to
+The tracker compares motion, overlap, width and height. It favors the same
+label when similar objects overlap, but a change from car to truck can still
+keep the same ID. IDs can change when objects cross or disappear. Check `missed` to
 distinguish a predicted position from a detection in the current frame.
 
 The example follows a single detection over two frames. For more, see
