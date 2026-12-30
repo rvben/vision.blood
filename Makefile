@@ -4,7 +4,14 @@ export BLOOD_JOBS ?= 2
 
 .PHONY: check lint test example outside installed
 
+check: export BLOOD_NO_VERDICT_CACHE := 1
 check: lint test example
+
+.PHONY: test-cached
+test-cached: export BLOOD_DB = $(TEST_DB)
+test-cached:
+	@case "$$BLOOD_DB" in /*) ;; *) echo "set TEST_DB to an absolute path for this checkout" >&2; exit 2;; esac
+	$(MAKE) test
 
 lint:
 	$(BLOOD) check .

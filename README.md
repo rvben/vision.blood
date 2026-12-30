@@ -31,7 +31,11 @@ Tracks after two frames: 1
 
 ## Checks
 
-`make check` runs type checking, lint, tests and the example. `make outside`
+For quick reruns, use `make test-cached TEST_DB="$HOME/.cache/vision.blood/tests"`.
+Keep this database private to one trusted checkout at a stable path.
+Blood can reuse passing results for unchanged tests.
+
+`make check` runs type checking, lint, all tests and the example. `make outside`
 checks the current commit in a separate project. After a release, `make installed`
 installs the tagged dependency in an empty package cache and checks its output.
 
