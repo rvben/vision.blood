@@ -5,7 +5,7 @@ Process images, detect motion and track objects in pure Blood.
 ## Install
 
 ```sh
-blood pkg add github:rvben/vision.blood@v0.1.0 --name vision
+blood pkg add github:rvben/vision.blood@v0.1.1 --name vision
 ```
 
 This workspace uses Blood 0.0.23.
