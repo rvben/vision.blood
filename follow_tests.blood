@@ -22,6 +22,26 @@ priv fn zone(name: str, kind: ZoneKind, left: f32, right: f32, loiter_ms: i64) -
     Zone { name: name.clone(), corners: square(left, right), kind: kind, labels: Vec.new(), loiter_ms: loiter_ms }
 }
 
+test "a walker keeps the same id when a wider walker behind them disappears" {
+    let tracker = Tracker.new(tracker_defaults())
+    let rear = Detection { label: .Person, score: 0.9f32, rect: Rect { x: 0.225f32, y: 0.225f32, w: 0.08f32, h: 0.10f32 } }
+    let first: [Detection; 2] = [at_box(.Person, 0.9f32, 0.20f32, 0.20f32), rear]
+    for n in 0i64..3i64 { step(mut tracker, n, first) }
+
+    // The narrow box moves half its width and overlaps the wider box more than its own last position.
+    let one: [Detection; 1] = [at_box(.Person, 0.9f32, 0.225f32, 0.20f32)]
+    step(mut tracker, 3i64, one)
+    assert tracker.tracks().len() == 2
+    assert tracker.tracks()[0].id == 1 && tracker.tracks()[0].missed == 0
+    assert tracker.tracks()[1].id == 2 && tracker.tracks()[1].missed == 1
+
+    let both: [Detection; 2] = [rear, at_box(.Person, 0.9f32, 0.25f32, 0.20f32)]
+    step(mut tracker, 4i64, both)
+    assert tracker.tracks().len() == 2
+    assert tracker.tracks()[0].rect.x == 0.25f32 && tracker.tracks()[0].missed == 0
+    assert tracker.tracks()[1].rect.w == rear.rect.w && tracker.tracks()[1].missed == 0
+}
+
 test "two walkers keep their ids across misses and a weak detection" {
     let tracker: Tracker = Tracker.new(tracker_defaults())
     let none: [Detection; 0] = []

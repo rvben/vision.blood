@@ -17,6 +17,10 @@ Use `Tracker.tracks` to inspect live tracks, including tentative tracks.
 Coordinates are fractions of the picture with the origin at top left. Supply
 timestamps in milliseconds to the tracker, in order.
 
+The tracker uses motion, overlap and similarity in width and height to match
+detections. IDs can change when objects cross or disappear. Check `missed` to
+distinguish a predicted position from a detection in the current frame.
+
 The example follows a single detection over two frames. For more, see
 [motion detection](motion_tests.blood), [image preparation](prepare_tests.blood)
 and [tracking and zones](follow_tests.blood). The package also decodes supported
@@ -38,6 +42,18 @@ Blood can reuse passing results for unchanged tests.
 `make check` runs type checking, lint, all tests and the example. `make outside`
 checks the current commit in a separate project. After a release, `make installed`
 installs the tagged dependency in an empty package cache and checks its output.
+
+## Try another compiler
+
+From the repository root, run the checks and [example](example/main.blood)
+with a specific Blood executable. Use an absolute path to the unpacked compiler.
+
+```sh
+make compat BLOOD=/path/to/blood
+```
+
+The target prints the compiler version, ignores workspace toolchain pins for this
+run and reruns the tests without cached verdicts.
 
 ## Related Blood libraries
 
